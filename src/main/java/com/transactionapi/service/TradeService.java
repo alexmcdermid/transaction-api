@@ -297,9 +297,7 @@ public class TradeService {
     }
 
     /**
-     * Summarizes P/L by close date, with margin charged monthly instead of in full at close:
-     * each bucket's pnl is P/L before margin for trades closed in it, minus the margin charged in it.
-     * Positions that stay open past the period still add that period's margin charge.
+     * Calendar buckets net only the closing month's margin on the close date.
      */
     public PnlSummaryResponse summarize(String userId, YearMonth month) {
         List<Trade> trades;
@@ -312,15 +310,13 @@ public class TradeService {
         }
         BigDecimal cadToUsdRate = exchangeRateService.cadToUsd();
 
-        // Each trade nets only the margin accrued in its closing month, on its close date. Stored realizedPnl
-        // and the year stats keep the full margin.
         Map<LocalDate, PnlBucketTotals> byDay = new TreeMap<>(Comparator.reverseOrder());
         Map<YearMonth, PnlBucketTotals> byMonth = new TreeMap<>(Comparator.reverseOrder());
         for (Trade trade : trades) {
-            BigDecimal marginFee = toUsdAmount(trade, closingMonthMarginFee(trade), cadToUsdRate);
-            BigDecimal pnl = toUsd(trade, cadToUsdRate)
-                    .add(toUsdMarginFee(trade, cadToUsdRate))
-                    .subtract(marginFee);
+            LocalDate closingMonthStart = trade.getClosedAt().withDayOfMonth(1);
+            BigDecimal priorMargin = marginInUsdBefore(trade, closingMonthStart, cadToUsdRate);
+            BigDecimal marginFee = marginInUsdBefore(trade, trade.getClosedAt(), cadToUsdRate).subtract(priorMargin);
+            BigDecimal pnl = toUsd(trade, cadToUsdRate).add(priorMargin);
             BigDecimal notional = toUsdNotional(trade, cadToUsdRate);
             byDay.computeIfAbsent(trade.getClosedAt(), key -> new PnlBucketTotals())
                     .addTrade(pnl, notional, marginFee);
@@ -420,6 +416,7 @@ public class TradeService {
 
     /**
      * Scoped aggregate stats for a year.
+     * Margin accrues while a position is held. Realized P/L and trade counts follow its close date.
      * When month is provided, best day is computed for that month.
      * When day is provided, best day is that exact day.
      */
@@ -495,14 +492,7 @@ public class TradeService {
                 scopedYear,
                 scopedMonth != null ? scopedMonth.toString() : null,
                 day != null ? day.toString() : null,
-                sumMarginFees(
-                        tradeRepository.findByUserIdAndClosedAtBetweenOrderByClosedAtDesc(
-                                userId,
-                                startDate,
-                                endDate.minusDays(1)
-                        ),
-                        cadToUsdRate
-                )
+                sumMarginAccrued(userId, startDate, endDate, cadToUsdRate)
         );
     }
 
@@ -995,11 +985,11 @@ public class TradeService {
         BigDecimal multiplier = trade.getAssetType() == AssetType.OPTION ? OPTION_MULTIPLIER : BigDecimal.ONE;
         BigDecimal gross = movement.multiply(trade.getQuantity()).multiply(multiplier);
         BigDecimal fees = trade.getFees() != null ? trade.getFees() : BigDecimal.ZERO;
-        BigDecimal marginFee = calculateMarginFee(trade);
+        BigDecimal marginFee = calculateMarginFeeBefore(trade, trade.getClosedAt());
         return gross.subtract(fees).subtract(marginFee).setScale(2, RoundingMode.HALF_UP);
     }
 
-    private BigDecimal calculateMarginFee(Trade trade) {
+    private BigDecimal calculateMarginFeeBefore(Trade trade, LocalDate endExclusive) {
         BigDecimal marginRate = trade.getMarginRate();
         if (marginRate == null || marginRate.compareTo(BigDecimal.ZERO) <= 0) {
             return BigDecimal.ZERO;
@@ -1007,7 +997,8 @@ public class TradeService {
         if (trade.getOpenedAt() == null || trade.getClosedAt() == null) {
             return BigDecimal.ZERO;
         }
-        long daysHeld = ChronoUnit.DAYS.between(trade.getOpenedAt(), trade.getClosedAt());
+        LocalDate accrualEnd = trade.getClosedAt().isBefore(endExclusive) ? trade.getClosedAt() : endExclusive;
+        long daysHeld = ChronoUnit.DAYS.between(trade.getOpenedAt(), accrualEnd);
         if (daysHeld <= 0) {
             return BigDecimal.ZERO;
         }
@@ -1021,28 +1012,13 @@ public class TradeService {
         return notional.multiply(rate).multiply(yearFraction).setScale(2, RoundingMode.HALF_UP);
     }
 
-    /**
-     * The part of a trade's margin fee accrued in the month it closes. Earlier months' share is rounded
-     * on its own and subtracted, so the closing-month share plus the earlier share equals the margin fee.
-     */
-    private BigDecimal closingMonthMarginFee(Trade trade) {
-        BigDecimal totalMarginFee = calculateMarginFee(trade);
-        LocalDate openedAt = trade.getOpenedAt();
-        LocalDate closingMonthStart = trade.getClosedAt().withDayOfMonth(1);
-        if (totalMarginFee.signum() <= 0 || !openedAt.isBefore(closingMonthStart)) {
-            return totalMarginFee;
-        }
-        BigDecimal daysHeld = BigDecimal.valueOf(ChronoUnit.DAYS.between(openedAt, trade.getClosedAt()));
-        BigDecimal daysBeforeClosingMonth = BigDecimal.valueOf(ChronoUnit.DAYS.between(openedAt, closingMonthStart));
-        BigDecimal chargedBeforeClosingMonth = totalMarginFee.multiply(daysBeforeClosingMonth)
-                .divide(daysHeld, 2, RoundingMode.HALF_UP);
-        return totalMarginFee.subtract(chargedBeforeClosingMonth);
-    }
-
-    private BigDecimal sumMarginFees(List<Trade> trades, BigDecimal cadToUsdRate) {
-        return trades.stream()
-                .map(trade -> toUsdMarginFee(trade, cadToUsdRate))
-                .filter(Objects::nonNull)
+    private BigDecimal sumMarginAccrued(
+            String userId, LocalDate startInclusive, LocalDate endExclusive, BigDecimal cadToUsdRate
+    ) {
+        // Subtract cumulative charges so extending a trade cannot change an earlier year's cents.
+        return tradeRepository.findMarginTradesHeldDuring(userId, startInclusive, endExclusive).stream()
+                .map(trade -> marginInUsdBefore(trade, endExclusive, cadToUsdRate)
+                        .subtract(marginInUsdBefore(trade, startInclusive, cadToUsdRate)))
                 .reduce(BigDecimal.ZERO, BigDecimal::add)
                 .setScale(2, RoundingMode.HALF_UP);
     }
@@ -1067,8 +1043,8 @@ public class TradeService {
         return toUsdAmount(trade, trade.getRealizedPnl(), cadToUsdRate);
     }
 
-    private BigDecimal toUsdMarginFee(Trade trade, BigDecimal cadToUsdRate) {
-        return toUsdAmount(trade, calculateMarginFee(trade), cadToUsdRate);
+    private BigDecimal marginInUsdBefore(Trade trade, LocalDate endExclusive, BigDecimal cadToUsdRate) {
+        return toUsdAmount(trade, calculateMarginFeeBefore(trade, endExclusive), cadToUsdRate);
     }
 
     private BigDecimal toUsdAmount(Trade trade, BigDecimal amount, BigDecimal cadToUsdRate) {
