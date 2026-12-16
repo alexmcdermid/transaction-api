@@ -36,6 +36,19 @@ public interface TradeRepository extends JpaRepository<Trade, UUID>, JpaSpecific
 
     List<Trade> findByUserIdAndClosedAtBetweenOrderByClosedAtDesc(String userId, LocalDate start, LocalDate end);
 
+    @Query("""
+            select t from Trade t
+            where t.userId = :userId
+              and t.marginRate > 0
+              and t.openedAt < :endExclusive
+              and t.closedAt > :startInclusive
+            """)
+    List<Trade> findMarginTradesHeldDuring(
+            @Param("userId") String userId,
+            @Param("startInclusive") LocalDate startInclusive,
+            @Param("endExclusive") LocalDate endExclusive
+    );
+
     Optional<Trade> findByIdAndUserId(UUID id, String userId);
 
     // Row locks taken in id order, so overlapping bulk moves queue up instead of each reading stale dates.
