@@ -537,11 +537,28 @@ public class TaxReportService {
                 .count();
     }
 
-    /** Same open date, account (including both unassigned) and direction: usually one position closed in parts. */
+    /**
+     * The same instrument (asset type, and for options the same type, strike and expiry), open date, account
+     * (including both unassigned) and direction: usually one position closed in parts.
+     */
     private static boolean isPossibleSamePosition(Trade lossTrade, Trade candidate) {
         return candidate.getOpenedAt().equals(lossTrade.getOpenedAt())
                 && Objects.equals(candidate.getAccountId(), lossTrade.getAccountId())
-                && candidate.getDirection() == lossTrade.getDirection();
+                && candidate.getDirection() == lossTrade.getDirection()
+                && sameInstrument(lossTrade, candidate);
+    }
+
+    private static boolean sameInstrument(Trade left, Trade right) {
+        if (left.getAssetType() != right.getAssetType()) {
+            return false;
+        }
+        if (left.getAssetType() != AssetType.OPTION) {
+            return true;
+        }
+        return left.getOptionType() == right.getOptionType()
+                && Objects.equals(left.getExpiryDate(), right.getExpiryDate())
+                && left.getStrikePrice() != null && right.getStrikePrice() != null
+                && left.getStrikePrice().compareTo(right.getStrikePrice()) == 0;
     }
 
     /** Candidate trades per symbol, sorted by open date, so each loss's window is found by binary search. */

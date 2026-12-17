@@ -391,6 +391,24 @@ class TaxReportServiceTest {
     }
 
     @Test
+    void aDifferentInstrumentOpenedTheSameDayIsNotTheSamePosition() {
+        LocalDate opened = LocalDate.of(2025, 6, 2);
+        Trade stockLoss = loss("AAPL").account(ibkr).heldBetween(opened, LocalDate.of(2025, 6, 15)).build();
+        Trade sameDayCall = trade("AAPL").account(ibkr).option(OptionType.CALL, "200", LocalDate.of(2025, 7, 18))
+                .heldBetween(opened, LocalDate.of(2025, 6, 20)).build();
+        Trade sameDayStock = trade("AAPL").account(ibkr).heldBetween(opened, LocalDate.of(2025, 6, 20)).build();
+
+        List<RepurchaseMatch> matches = TaxReportService.reviewRepurchases(
+                List.of(stockLoss), List.of(stockLoss, sameDayCall, sameDayStock), reportAccounts);
+
+        assertThat(matches)
+                .extracting(match -> match.matchTrade().getId(), RepurchaseMatch::possibleSamePosition)
+                .containsExactlyInAnyOrder(tuple(sameDayCall.getId(), false), tuple(sameDayStock.getId(), true));
+        assertThat(TaxReportService.countRepurchaseFlags(
+                List.of(stockLoss), List.of(stockLoss, sameDayCall, sameDayStock), reportAccounts)).isEqualTo(1);
+    }
+
+    @Test
     void repurchaseWindowIncludesExactlyThirtyDaysEitherSideInAnyCandidateOrder() {
         Trade lossTrade = loss("AAPL").heldBetween(LocalDate.of(2025, 5, 1), LocalDate.of(2025, 6, 15)).build();
         Trade thirtyOneBefore = trade("AAPL").heldBetween(LocalDate.of(2025, 5, 15), LocalDate.of(2025, 5, 16)).build();

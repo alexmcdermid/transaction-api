@@ -21,6 +21,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -65,6 +66,8 @@ final class CraTaxCalculator {
     private final Map<UUID, BigDecimal> assignedPremiumProceedsCad = new HashMap<>();
     private final Map<UUID, BigDecimal> assignedFeesOutlaysCad = new HashMap<>();
     private final Map<UUID, BigDecimal> assignedCostAdjustmentCad = new HashMap<>();
+    /** Every USD/CAD rate a conversion actually used, by the transaction date it converted. */
+    private final NavigableMap<LocalDate, BigDecimal> ratesUsed = new TreeMap<>();
 
     private CraTaxCalculator(Integer taxYear, ReportAccounts accounts, OptionOutcomes outcomes, UsdCadRates.RateTable rates) {
         this.taxYear = taxYear;
@@ -90,8 +93,9 @@ final class CraTaxCalculator {
     private CraTaxReport compute(List<Trade> trades) {
         List<Trade> taxable = trades.stream().filter(trade -> !accounts.isTaxFree(trade.getAccountId())).toList();
 
+        // Only what the period needs is converted, so an unrelated old trade without a rate can't break it.
         for (Trade option : taxable) {
-            if (option.getAssetType() == AssetType.OPTION) {
+            if (option.getAssetType() == AssetType.OPTION && neededForPeriod(option)) {
                 addOption(option);
             }
         }
@@ -100,7 +104,8 @@ final class CraTaxCalculator {
                 .collect(Collectors.groupingBy(Trade::getSymbol, TreeMap::new, Collectors.toList()));
         longSharesBySymbol.forEach(this::poolShares);
         for (Trade trade : taxable) {
-            if (trade.getAssetType() == AssetType.STOCK && trade.getDirection() == TradeDirection.SHORT) {
+            if (trade.getAssetType() == AssetType.STOCK && trade.getDirection() == TradeDirection.SHORT
+                    && inPeriod(trade.getClosedAt())) {
                 addShortSale(trade);
             }
         }
@@ -131,8 +136,26 @@ final class CraTaxCalculator {
                 periodPremiums,
                 marginInterest,
                 lotView,
-                ratesUsed(taxable)
+                ratesUsed
         );
+    }
+
+    /**
+     * An option closed in the period, or a written put assigned before the period ends: the shares it put
+     * into the pool carry its premium into the period's cost.
+     */
+    private boolean neededForPeriod(Trade option) {
+        if (inPeriod(option.getClosedAt())) {
+            return true;
+        }
+        boolean assignedPut = option.getDirection() == TradeDirection.SHORT
+                && option.getOptionType() == OptionType.PUT
+                && outcomes.of(option).kind() == OptionOutcomes.Kind.ASSIGNED;
+        return assignedPut && !option.getClosedAt().isAfter(periodEnd());
+    }
+
+    private LocalDate periodEnd() {
+        return taxYear != null ? LocalDate.of(taxYear, 12, 31) : LocalDate.MAX;
     }
 
     private void addOption(Trade option) {
@@ -152,6 +175,9 @@ final class CraTaxCalculator {
                 assignedFeesOutlaysCad.merge(shares.getId(), feesCad, BigDecimal::add);
             } else {
                 assignedCostAdjustmentCad.merge(shares.getId(), feesCad.subtract(openValueCad), BigDecimal::add);
+            }
+            if (!inPeriod(option.getClosedAt())) {
+                return;
             }
             optionPremiums.add(new OptionPremium(
                     option.getId(), option.getSymbol(), description, option.getOpenedAt(), option.getClosedAt(),
@@ -194,21 +220,17 @@ final class CraTaxCalculator {
         ));
     }
 
-    /** Runs one symbol's taxable long share trades through an average-cost pool. */
+    /**
+     * Runs one symbol's taxable long share trades through an average-cost pool, up to the end of the period.
+     * Amounts are converted as each event is reached, so events after the period need no rate.
+     */
     private void poolShares(String symbol, List<Trade> longShareTradesInEveryAccount) {
         List<PoolEvent> events = new ArrayList<>();
         for (Trade trade : longShareTradesInEveryAccount) {
-            if (accounts.isTaxFree(trade.getAccountId())) {
-                continue;
+            if (!accounts.isTaxFree(trade.getAccountId())) {
+                events.add(new PoolEvent(trade, true, trade.getOpenedAt()));
+                events.add(new PoolEvent(trade, false, trade.getClosedAt()));
             }
-            BigDecimal buyCostCad = cad(trade.getEntryPrice().multiply(trade.getQuantity()), trade.getCurrency(), trade.getOpenedAt())
-                    .add(assignedCostAdjustmentCad.getOrDefault(trade.getId(), ZERO));
-            BigDecimal proceedsCad = cad(trade.getExitPrice().multiply(trade.getQuantity()), trade.getCurrency(), trade.getClosedAt())
-                    .add(assignedPremiumProceedsCad.getOrDefault(trade.getId(), ZERO));
-            BigDecimal outlaysCad = cad(trade.getFees(), trade.getCurrency(), trade.getClosedAt())
-                    .add(assignedFeesOutlaysCad.getOrDefault(trade.getId(), ZERO));
-            events.add(new PoolEvent(trade, true, trade.getOpenedAt(), buyCostCad, ZERO));
-            events.add(new PoolEvent(trade, false, trade.getClosedAt(), proceedsCad, outlaysCad));
         }
         events.sort(Comparator.comparing(PoolEvent::date)
                 .thenComparing(event -> event.buy() ? 0 : 1)
@@ -217,13 +239,12 @@ final class CraTaxCalculator {
         LocalDate periodStart = taxYear != null ? LocalDate.of(taxYear, 1, 1) : LocalDate.MIN;
         BigDecimal shares = BigDecimal.ZERO;
         BigDecimal totalCost = ZERO;
-        // Denied losses from sales that emptied the pool wait for the repurchase they belong to.
-        List<PendingDenial> pendingDenials = new ArrayList<>();
+        // Denied losses waiting for the substitute purchase they belong to, by that purchase's trade id.
+        Map<UUID, BigDecimal> pendingDenialByTradeId = new HashMap<>();
         boolean openingWritten = taxYear == null;
 
-        for (int index = 0; index < events.size(); index++) {
-            PoolEvent event = events.get(index);
-            if (taxYear != null && event.date().getYear() > taxYear) {
+        for (PoolEvent event : events) {
+            if (event.date().isAfter(periodEnd())) {
                 break;
             }
             if (!openingWritten && !event.date().isBefore(periodStart)) {
@@ -233,65 +254,61 @@ final class CraTaxCalculator {
             Trade trade = event.trade();
             BigDecimal quantity = trade.getQuantity();
             if (event.buy()) {
+                BigDecimal buyCostCad = cad(trade.getEntryPrice().multiply(quantity), trade.getCurrency(), trade.getOpenedAt())
+                        .add(assignedCostAdjustmentCad.getOrDefault(trade.getId(), ZERO));
                 shares = shares.add(quantity);
-                totalCost = totalCost.add(event.amountCad());
-                ledger(symbol, event, LedgerEntry.BUY, trade.getEntryPrice(), event.amountCad(), shares, totalCost, null);
-                for (PendingDenial pending : pendingDenials) {
-                    if (!event.date().isAfter(pending.until())) {
-                        totalCost = totalCost.add(pending.amountCad());
-                        ledger(symbol, event, LedgerEntry.SUPERFICIAL_LOSS_ADDED, null, pending.amountCad(), shares, totalCost, null);
-                    }
+                totalCost = totalCost.add(buyCostCad);
+                ledger(symbol, event, LedgerEntry.BUY, trade.getEntryPrice(), buyCostCad, shares, totalCost, null);
+                BigDecimal pendingDenial = pendingDenialByTradeId.remove(trade.getId());
+                if (pendingDenial != null) {
+                    totalCost = totalCost.add(pendingDenial);
+                    ledger(symbol, event, LedgerEntry.SUPERFICIAL_LOSS_ADDED, null, pendingDenial, shares, totalCost, null);
                 }
-                pendingDenials.clear();
                 continue;
             }
 
+            BigDecimal proceedsCad = cad(trade.getExitPrice().multiply(quantity), trade.getCurrency(), trade.getClosedAt())
+                    .add(assignedPremiumProceedsCad.getOrDefault(trade.getId(), ZERO));
+            BigDecimal outlaysCad = cad(trade.getFees(), trade.getCurrency(), trade.getClosedAt())
+                    .add(assignedFeesOutlaysCad.getOrDefault(trade.getId(), ZERO));
             BigDecimal costSold = shares.signum() == 0
                     ? ZERO
                     : totalCost.multiply(quantity).divide(shares, 2, RoundingMode.HALF_UP);
-            BigDecimal gain = event.amountCad().subtract(costSold).subtract(event.outlaysCad());
+            BigDecimal gain = proceedsCad.subtract(costSold).subtract(outlaysCad);
             shares = shares.subtract(quantity);
             totalCost = shares.signum() == 0 ? ZERO : totalCost.subtract(costSold);
-            ledger(symbol, event, LedgerEntry.SELL, trade.getExitPrice(), event.amountCad(), shares, totalCost, gain);
+            ledger(symbol, event, LedgerEntry.SELL, trade.getExitPrice(), proceedsCad, shares, totalCost, gain);
 
             BigDecimal denied = ZERO;
             if (gain.signum() < 0) {
                 SuperficialLossCheck check = checkSuperficialLoss(trade, gain.negate(), longShareTradesInEveryAccount);
                 denied = check.deniedCad();
-                if (denied.signum() > 0) {
-                    BigDecimal addedToPool = check.taxableShareOfDenied();
-                    String addedTo;
-                    if (addedToPool.signum() == 0) {
-                        addedTo = "Lost: the substitute shares are in a tax-free account";
-                    } else if (shares.signum() > 0) {
-                        totalCost = totalCost.add(addedToPool);
-                        ledger(symbol, event, LedgerEntry.SUPERFICIAL_LOSS_ADDED, null, addedToPool, shares, totalCost, null);
-                        addedTo = "Added " + addedToPool + " to the cost of the " + symbol + " shares held " + event.date();
-                    } else {
-                        LocalDate until = event.date().plusDays(SUPERFICIAL_LOSS_WINDOW_DAYS);
-                        pendingDenials.add(new PendingDenial(addedToPool, until));
-                        LocalDate repurchase = nextTaxableBuy(events, index, until);
-                        addedTo = "Added " + addedToPool + " to the cost of the " + symbol + " shares bought "
-                                + (repurchase != null ? repurchase : "after the sale");
-                    }
-                    BigDecimal lost = denied.subtract(addedToPool);
-                    if (lost.signum() > 0 && addedToPool.signum() > 0) {
-                        addedTo += "; " + lost + " lost to tax-free account repurchases";
-                    }
-                    superficialLosses.add(new SuperficialLoss(
-                            event.date(), trade.getId(), symbol, quantity, gain.negate(), check.sharesBought(),
-                            check.sharesHeld(), denied, addedTo
-                    ));
-                } else {
-                    superficialLosses.add(new SuperficialLoss(
-                            event.date(), trade.getId(), symbol, quantity, gain.negate(), check.sharesBought(),
-                            check.sharesHeld(), ZERO, "Not superficial"
-                    ));
+                List<String> destinations = new ArrayList<>();
+                if (check.addNowCad().signum() > 0) {
+                    totalCost = totalCost.add(check.addNowCad());
+                    ledger(symbol, event, LedgerEntry.SUPERFICIAL_LOSS_ADDED, null, check.addNowCad(), shares, totalCost, null);
+                    destinations.add("Added " + check.addNowCad() + " to the cost of the " + symbol + " shares held "
+                            + event.date());
                 }
+                for (Map.Entry<Trade, BigDecimal> later : check.addAtPurchaseCad().entrySet()) {
+                    pendingDenialByTradeId.merge(later.getKey().getId(), later.getValue(), BigDecimal::add);
+                    destinations.add("Added " + later.getValue() + " to the cost of the " + symbol + " shares bought "
+                            + later.getKey().getOpenedAt());
+                }
+                if (check.lostCad().signum() > 0) {
+                    destinations.add(destinations.isEmpty()
+                            ? "Lost: the substitute shares are in a tax-free account"
+                            : check.lostCad() + " lost to tax-free account repurchases");
+                }
+                superficialLosses.add(new SuperficialLoss(
+                        event.date(), trade.getId(), symbol, quantity, gain.negate(), check.sharesBought(),
+                        check.sharesHeld(), denied,
+                        denied.signum() > 0 ? String.join("; ", destinations) : "Not superficial"
+                ));
             }
             dispositions.add(new Disposition(
                     event.date(), trade.getId(), symbol, TradeLots.description(trade), DispositionKind.SHARES,
-                    accounts.name(trade.getAccountId()), event.amountCad(), costSold, event.outlaysCad(), gain, denied
+                    accounts.name(trade.getAccountId()), proceedsCad, costSold, outlaysCad, gain, denied
             ));
         }
         if (!openingWritten && shares.signum() > 0) {
@@ -299,47 +316,72 @@ final class CraTaxCalculator {
         }
     }
 
+    /**
+     * Denied = loss * min(sold, bought, held) / sold, counting shares bought from 30 days before to 30 days
+     * after the sale and held at the end of day 30, in any account. The denial follows the substitute
+     * shares: those bought in the window, other than the sold trade, and still held after it. A substitute
+     * in a tax-free account takes its share with it (lost); a taxable one bought by the sale date is already
+     * in the pool; a taxable one bought later receives its share when bought. When the only substitutes are
+     * shares held from before the window (the sold lot itself was bought in it), the pool still holding them
+     * receives the taxable share.
+     */
     private SuperficialLossCheck checkSuperficialLoss(Trade sale, BigDecimal lossCad, List<Trade> longShareTradesInEveryAccount) {
-        LocalDate windowStart = sale.getClosedAt().minusDays(SUPERFICIAL_LOSS_WINDOW_DAYS);
-        LocalDate windowEnd = sale.getClosedAt().plusDays(SUPERFICIAL_LOSS_WINDOW_DAYS);
+        LocalDate saleDate = sale.getClosedAt();
+        LocalDate windowStart = saleDate.minusDays(SUPERFICIAL_LOSS_WINDOW_DAYS);
+        LocalDate windowEnd = saleDate.plusDays(SUPERFICIAL_LOSS_WINDOW_DAYS);
         BigDecimal bought = BigDecimal.ZERO;
         BigDecimal heldTaxable = BigDecimal.ZERO;
-        BigDecimal heldTaxFree = BigDecimal.ZERO;
+        BigDecimal held = BigDecimal.ZERO;
+        List<Trade> substitutes = new ArrayList<>();
         for (Trade trade : longShareTradesInEveryAccount) {
-            if (!trade.getOpenedAt().isBefore(windowStart) && !trade.getOpenedAt().isAfter(windowEnd)) {
+            boolean boughtInWindow = !trade.getOpenedAt().isBefore(windowStart) && !trade.getOpenedAt().isAfter(windowEnd);
+            boolean heldAfterWindow = !trade.getOpenedAt().isAfter(windowEnd) && trade.getClosedAt().isAfter(windowEnd);
+            if (boughtInWindow) {
                 bought = bought.add(trade.getQuantity());
             }
-            boolean heldAfterWindow = !trade.getOpenedAt().isAfter(windowEnd) && trade.getClosedAt().isAfter(windowEnd);
             if (heldAfterWindow) {
-                if (accounts.isTaxFree(trade.getAccountId())) {
-                    heldTaxFree = heldTaxFree.add(trade.getQuantity());
-                } else {
+                held = held.add(trade.getQuantity());
+                if (!accounts.isTaxFree(trade.getAccountId())) {
                     heldTaxable = heldTaxable.add(trade.getQuantity());
+                }
+                if (boughtInWindow && !trade.getId().equals(sale.getId())) {
+                    substitutes.add(trade);
                 }
             }
         }
-        BigDecimal held = heldTaxable.add(heldTaxFree);
         BigDecimal sold = sale.getQuantity();
         BigDecimal substituted = sold.min(bought).min(held);
         if (substituted.signum() <= 0) {
-            return new SuperficialLossCheck(bought, held, ZERO, ZERO);
+            return new SuperficialLossCheck(bought, held, ZERO, ZERO, Map.of(), ZERO);
         }
         BigDecimal denied = lossCad.multiply(substituted).divide(sold, 2, RoundingMode.HALF_UP).min(lossCad);
-        BigDecimal taxableShare = denied.multiply(heldTaxable).divide(held, 2, RoundingMode.HALF_UP);
-        return new SuperficialLossCheck(bought, held, denied, taxableShare);
-    }
 
-    private static LocalDate nextTaxableBuy(List<PoolEvent> events, int fromIndex, LocalDate until) {
-        for (int index = fromIndex + 1; index < events.size(); index++) {
-            PoolEvent event = events.get(index);
-            if (event.date().isAfter(until)) {
-                return null;
-            }
-            if (event.buy()) {
-                return event.date();
+        if (substitutes.isEmpty()) {
+            BigDecimal taxableShare = denied.multiply(heldTaxable).divide(held, 2, RoundingMode.HALF_UP);
+            return new SuperficialLossCheck(bought, held, denied, taxableShare, Map.of(), denied.subtract(taxableShare));
+        }
+        substitutes.sort(Comparator.comparing(Trade::getOpenedAt).thenComparing(trade -> trade.getId().toString()));
+        BigDecimal substituteShares = substitutes.stream().map(Trade::getQuantity).reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal addNow = ZERO;
+        BigDecimal lost = ZERO;
+        Map<Trade, BigDecimal> addAtPurchase = new LinkedHashMap<>();
+        BigDecimal allocated = ZERO;
+        for (int index = 0; index < substitutes.size(); index++) {
+            Trade substitute = substitutes.get(index);
+            // The last substitute takes the rounding remainder, so the parts always add up to the denial.
+            BigDecimal part = index == substitutes.size() - 1
+                    ? denied.subtract(allocated)
+                    : denied.multiply(substitute.getQuantity()).divide(substituteShares, 2, RoundingMode.HALF_UP);
+            allocated = allocated.add(part);
+            if (accounts.isTaxFree(substitute.getAccountId())) {
+                lost = lost.add(part);
+            } else if (!substitute.getOpenedAt().isAfter(saleDate)) {
+                addNow = addNow.add(part);
+            } else {
+                addAtPurchase.merge(substitute, part, BigDecimal::add);
             }
         }
-        return null;
+        return new SuperficialLossCheck(bought, held, denied, addNow, addAtPurchase, lost);
     }
 
     private void addOpeningBalance(String symbol, LocalDate periodStart, BigDecimal shares, BigDecimal totalCost) {
@@ -376,12 +418,17 @@ final class CraTaxCalculator {
     }
 
     private LotTrade lotTrade(Trade trade) {
-        TradeLots.Lot lot = TradeLots.lot(trade);
+        BigDecimal units = trade.getQuantity().multiply(TradeCalculations.multiplier(trade.getAssetType()));
         boolean isShort = trade.getDirection() == TradeDirection.SHORT;
-        // Proceeds arrive when the position is sold; cost when it is bought. A short sells first.
-        BigDecimal proceedsCad = cad(lot.proceeds(), trade.getCurrency(), isShort ? trade.getOpenedAt() : trade.getClosedAt());
-        BigDecimal costCad = cad(lot.cost(), trade.getCurrency(), isShort ? trade.getClosedAt() : trade.getOpenedAt());
-        BigDecimal outlaysCad = cad(lot.outlays(), trade.getCurrency(), trade.getClosedAt());
+        // Proceeds arrive when the position is sold, cost when it is bought; a short sells first. Exact
+        // values are converted before rounding, as the CRA view does, so a single lot matches it.
+        BigDecimal proceedsCad = isShort
+                ? cad(trade.getEntryPrice().multiply(units), trade.getCurrency(), trade.getOpenedAt())
+                : cad(trade.getExitPrice().multiply(units), trade.getCurrency(), trade.getClosedAt());
+        BigDecimal costCad = isShort
+                ? cad(trade.getExitPrice().multiply(units), trade.getCurrency(), trade.getClosedAt())
+                : cad(trade.getEntryPrice().multiply(units), trade.getCurrency(), trade.getOpenedAt());
+        BigDecimal outlaysCad = cad(trade.getFees(), trade.getCurrency(), trade.getClosedAt());
         return new LotTrade(
                 trade, accounts.name(trade.getAccountId()), accounts.isTaxFree(trade.getAccountId()),
                 proceedsCad, costCad, outlaysCad, proceedsCad.subtract(costCad).subtract(outlaysCad)
@@ -458,31 +505,16 @@ final class CraTaxCalculator {
         return totals;
     }
 
-    private NavigableMap<LocalDate, BigDecimal> ratesUsed(List<Trade> taxable) {
-        LocalDate first = taxable.stream()
-                .filter(trade -> trade.getCurrency() != Currency.CAD)
-                .map(Trade::getOpenedAt)
-                .min(Comparator.naturalOrder())
-                .orElse(null);
-        if (first == null) {
-            return new TreeMap<>();
-        }
-        LocalDate last = taxYear != null ? LocalDate.of(taxYear, 12, 31) : taxable.stream()
-                .map(Trade::getClosedAt)
-                .max(Comparator.naturalOrder())
-                .orElse(first);
-        if (taxYear != null && first.isBefore(LocalDate.of(taxYear, 1, 1))) {
-            first = LocalDate.of(taxYear, 1, 1);
-        }
-        return rates.between(first, last);
-    }
-
     private boolean inPeriod(LocalDate date) {
         return taxYear == null || date.getYear() == taxYear;
     }
 
     private BigDecimal cad(BigDecimal amount, Currency currency, LocalDate date) {
-        return amount.multiply(rates.cadPer(currency, date)).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal rate = rates.cadPer(currency, date);
+        if (currency != Currency.CAD) {
+            ratesUsed.put(date, rate);
+        }
+        return amount.multiply(rate).setScale(2, RoundingMode.HALF_UP);
     }
 
     private static BigDecimal averageCost(BigDecimal totalCost, BigDecimal shares) {
@@ -495,18 +527,21 @@ final class CraTaxCalculator {
 
     private static final BigDecimal ZERO = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
 
-    /** A taxable long share trade's buy (amount is its cost) or sell (amount is its proceeds). */
-    private record PoolEvent(Trade trade, boolean buy, LocalDate date, BigDecimal amountCad, BigDecimal outlaysCad) {
+    /** A taxable long share trade's buy or sell. */
+    private record PoolEvent(Trade trade, boolean buy, LocalDate date) {
     }
 
+    /**
+     * The denial and where it goes: {@code addNowCad} to the pool at the sale, {@code addAtPurchaseCad} to
+     * the pool when each later substitute is bought, {@code lostCad} to tax-free accounts.
+     */
     private record SuperficialLossCheck(
             BigDecimal sharesBought,
             BigDecimal sharesHeld,
             BigDecimal deniedCad,
-            BigDecimal taxableShareOfDenied
+            BigDecimal addNowCad,
+            Map<Trade, BigDecimal> addAtPurchaseCad,
+            BigDecimal lostCad
     ) {
-    }
-
-    private record PendingDenial(BigDecimal amountCad, LocalDate until) {
     }
 }

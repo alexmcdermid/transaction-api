@@ -36,7 +36,8 @@ import org.springframework.stereotype.Service;
 public class TaxReportPdfWriter {
 
     static final String DISCLOSURE = "Exports summarize trades recorded in tradelog. They are not official tax slips, "
-            + "tax filings, or tax advice. Amounts are in each trade's recorded currency, with no exchange-rate conversion.";
+            + "tax filings, or tax advice. The tracker's figures are in each trade's recorded currency; the CRA view is "
+            + "in Canadian dollars at Bank of Canada daily rates.";
 
     private static final Font TITLE_FONT = new Font(Font.HELVETICA, 16, Font.BOLD);
     private static final Font HEADING_FONT = new Font(Font.HELVETICA, 11, Font.BOLD);

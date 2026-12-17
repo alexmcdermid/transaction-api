@@ -10,6 +10,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.time.Year;
 import java.util.Collections;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -99,24 +100,29 @@ public class UsdCadRates {
             return entry.getValue();
         }
 
-        /** The mean of the year's daily rates, 4 decimals, for amounts spread over the year such as interest. */
+        /**
+         * The mean of the year's daily rates, 4 decimals, for amounts spread over the year such as interest. A
+         * finished year must have rates from its first week through its last, so a feed that stopped early
+         * can't pass off a part-year average; the current year averages the days so far.
+         */
         public BigDecimal annualAverageCadPerUsd(int year) {
-            Map<LocalDate, BigDecimal> yearRates =
-                    cadPerUsdByDate.subMap(LocalDate.of(year, 1, 1), true, LocalDate.of(year, 12, 31), true);
-            if (yearRates.isEmpty()) {
+            LocalDate yearStart = LocalDate.of(year, 1, 1);
+            LocalDate yearEnd = LocalDate.of(year, 12, 31);
+            NavigableMap<LocalDate, BigDecimal> yearRates = cadPerUsdByDate.subMap(yearStart, true, yearEnd, true);
+            boolean finishedYear = year < Year.now().getValue();
+            boolean incomplete = yearRates.isEmpty()
+                    || yearRates.firstKey().isAfter(yearStart.plusDays(MAX_DAYS_BACK))
+                    || (finishedYear && yearRates.lastKey().isBefore(yearEnd.minusDays(MAX_DAYS_BACK)));
+            if (incomplete) {
                 throw new ResponseStatusException(
                         HttpStatus.UNPROCESSABLE_ENTITY,
-                        "No Bank of Canada USD/CAD rates for " + year
+                        "Bank of Canada USD/CAD rates for " + year + " are incomplete"
+                                + (yearRates.isEmpty() ? "" : " (" + yearRates.firstKey() + " to " + yearRates.lastKey() + ")")
                 );
             }
             return yearRates.values().stream()
                     .reduce(BigDecimal.ZERO, BigDecimal::add)
                     .divide(BigDecimal.valueOf(yearRates.size()), 4, RoundingMode.HALF_UP);
-        }
-
-        /** The rates actually used between two dates, inclusive, for the workbook's rate sheet. */
-        public NavigableMap<LocalDate, BigDecimal> between(LocalDate from, LocalDate through) {
-            return Collections.unmodifiableNavigableMap(cadPerUsdByDate.subMap(from, true, through, true));
         }
     }
 }
