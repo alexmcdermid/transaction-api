@@ -237,9 +237,25 @@ public class TaxReportService {
         taxYearPassService.requirePaidPass(reader.user(), taxYear);
     }
 
-    private void requireValidTaxYear(Integer taxYear) {
+    /**
+     * Tax years start at {@link #EARLIEST_TAX_YEAR}. Admins also read a year that hasn't started, from trades
+     * logged with a future close date; a pass can't be bought for one, so anyone else stops at the current year.
+     */
+    private void requireValidTaxYear(TaxReportReader reader, Integer taxYear) {
+        if (taxYear == null) {
+            return;
+        }
+        if (reader.admin()) {
+            if (taxYear < EARLIEST_TAX_YEAR) {
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Tax year must be " + EARLIEST_TAX_YEAR + " or later"
+                );
+            }
+            return;
+        }
         int currentTaxYear = currentTaxYear();
-        if (taxYear != null && (taxYear < EARLIEST_TAX_YEAR || taxYear > currentTaxYear)) {
+        if (taxYear < EARLIEST_TAX_YEAR || taxYear > currentTaxYear) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
                     "Tax year must be between " + EARLIEST_TAX_YEAR + " and " + currentTaxYear
@@ -249,7 +265,7 @@ public class TaxReportService {
 
     private TaxReportData loadReportData(TaxReportReader reader, TaxReportFilters requestedFilters) {
         SelectedFilters filters = SelectedFilters.of(requestedFilters);
-        requireValidTaxYear(filters.taxYear());
+        requireValidTaxYear(reader, filters.taxYear());
         requireAccess(reader, filters.taxYear());
         String authUserId = reader.user().getAuthId();
 

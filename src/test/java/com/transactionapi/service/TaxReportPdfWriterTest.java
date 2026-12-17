@@ -92,7 +92,7 @@ class TaxReportPdfWriterTest {
             rates.put(date, new BigDecimal("1.3500"));
         }
         return CraTaxCalculator.compute(taxYear, trades, reportAccounts, OptionOutcomes.infer(trades),
-                new UsdCadRates.RateTable(rates));
+                new UsdCadRates.RateTable(rates, LocalDate.of(2026, 1, 15)));
     }
 
     private static String text(byte[] pdf) throws IOException {

@@ -294,17 +294,54 @@ class TaxReportsControllerTest {
         String expectedMessage = "Tax year must be between 2000 and " + currentTaxYear;
 
         for (int taxYear : List.of(1999, currentTaxYear + 1)) {
-            postSummary(ADMIN, "{\"taxYear\":" + taxYear + "}")
-                    .andExpect(status().isBadRequest())
-                    .andExpect(jsonPath("$.message").value(expectedMessage));
             // Before the pass check, so a user without a pass also learns the year is invalid.
             postSummary(NOT_ADMIN, "{\"taxYear\":" + taxYear + "}")
                     .andExpect(status().isBadRequest())
                     .andExpect(jsonPath("$.message").value(expectedMessage));
-            postExport(ADMIN, "{\"reportType\":\"TRADE_LEDGER\",\"filters\":{\"taxYear\":" + taxYear + "}}")
+            postExport(NOT_ADMIN, "{\"reportType\":\"TRADE_LEDGER\",\"filters\":{\"taxYear\":" + taxYear + "}}")
                     .andExpect(status().isBadRequest())
                     .andExpect(jsonPath("$.message").value(expectedMessage));
         }
+        postSummary(ADMIN, "{\"taxYear\":1999}")
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Tax year must be 2000 or later"));
+        postExport(ADMIN, "{\"reportType\":\"TRADE_LEDGER\",\"filters\":{\"taxYear\":1999}}")
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Tax year must be 2000 or later"));
+    }
+
+    @Test
+    void adminsReadAYearThatHasNotStartedFromTradesClosingThen() throws Exception {
+        int currentTaxYear = Year.now().getValue();
+        int nextTaxYear = currentTaxYear + 1;
+        String nextYearFilter = "{\"taxYear\":" + nextTaxYear + "}";
+        recordStock(ADMIN, "SHOP", Currency.CAD, TradeDirection.LONG, "50.00", "55.00", null,
+                LocalDate.of(currentTaxYear, 1, 2), LocalDate.of(nextTaxYear, 1, 15));
+        recordStock(NOT_ADMIN, "SHOP", Currency.CAD, TradeDirection.LONG, "50.00", "55.00", null,
+                LocalDate.of(currentTaxYear, 1, 2), LocalDate.of(nextTaxYear, 1, 15));
+
+        mockMvc.perform(get(ApiPaths.REPORTS_TAX_YEARS).header("X-User-Id", ADMIN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.years[0].taxYear").value(nextTaxYear))
+                .andExpect(jsonPath("$.years[0].unlocked").value(true))
+                .andExpect(jsonPath("$.years[0].purchasable").value(false));
+        postSummary(ADMIN, nextYearFilter)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tradeCount").value(1));
+        // Only the closing row is dated in the next year.
+        assertThat(parseCsv(exportCsv(ADMIN, "{\"reportType\":\"TRANSACTIONS\",\"filters\":" + nextYearFilter + "}")))
+                .hasSize(1);
+        assertThat(workbookSheet(ADMIN, nextYearFilter, "CRA gains", "Date")).hasSize(1);
+
+        // Anyone else stays at the current year: a pass can't be bought for a year that hasn't started.
+        mockMvc.perform(get(ApiPaths.REPORTS_TAX_YEARS).header("X-User-Id", NOT_ADMIN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.years[0].taxYear").value(nextTaxYear))
+                .andExpect(jsonPath("$.years[0].unlocked").value(false))
+                .andExpect(jsonPath("$.years[0].purchasable").value(false));
+        postSummary(NOT_ADMIN, nextYearFilter)
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Tax year must be between 2000 and " + currentTaxYear));
     }
 
     @Test

@@ -49,7 +49,9 @@ Every field is optional. Fields combine with AND and values within a field with 
 every year.
 
 - `taxYear`: one calendar year, `2000` to the current year, otherwise
-  `400 Tax year must be between 2000 and <current year>`. Null means all years.
+  `400 Tax year must be between 2000 and <current year>`. Admins can also read a year that hasn't
+  started (trades logged with a future close date), so for them only `400 Tax year must be 2000 or
+  later` applies. A pass can't be bought for a year that hasn't started. Null means all years.
 - Accounts work like the trade list's account filter: the selection is `accountIds` plus, when
   `includeUnassigned` is `true`, trades with no account. An empty selection (no ids, and
   `includeUnassigned` not `true`) means every account and unassigned trades too. So:
@@ -339,7 +341,10 @@ excluded; unassigned trades count as taxable). It is an aid for an accountant, n
 - **Currency.** Every amount is converted to CAD at the Bank of Canada daily USD/CAD rate (series
   `FXUSDCAD`) of its own date: purchases at the buy date, sales at the sale date. A day without a rate
   (weekend, holiday) uses the latest earlier business day, up to 7 days back; a longer gap answers
-  `422`. History since 2017 ships in `src/main/resources/fx/bank-of-canada-usd-cad.csv` (source: Bank
+  `422`. A date after the day the report runs hasn't happened yet, so it uses the latest published
+  rate (still checked against the 7-day limit from today), and so does margin interest for a year that
+  hasn't started. The workbook marks those rates `Provisional: latest published`, and the workbook and
+  PDF add a note whenever a report uses one. History since 2017 ships in `src/main/resources/fx/bank-of-canada-usd-cad.csv` (source: Bank
   of Canada); later days come from the app's daily rate feed in `exchange_rates`. Refresh the file
   from `https://www.bankofcanada.ca/valet/observations/FXUSDCAD/json?start_date=2017-01-01` when the
   feed has gaps.

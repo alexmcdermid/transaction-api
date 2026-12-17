@@ -136,7 +136,8 @@ final class CraTaxCalculator {
                 periodPremiums,
                 marginInterest,
                 lotView,
-                ratesUsed
+                ratesUsed,
+                rates.today()
         );
     }
 

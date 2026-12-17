@@ -38,6 +38,10 @@ public class TaxReportXlsxWriter {
     static final String PREMIUM_NOTE = "Written options are recognized net at close, as the tracker records "
             + "them. Under s.49(1) a premium belongs to the year the option was written; the Option premiums sheet "
             + "flags options written in an earlier year.";
+    /** Added wherever a report converts an amount dated after the day it ran. */
+    static final String PROVISIONAL_RATES_NOTE = "Some trades are dated after the day this report ran, so they "
+            + "use the latest published Bank of Canada rate. Those CAD amounts are provisional until their own "
+            + "day's rate is published.";
     static final String MARGIN_NOTE = "Margin interest is the tracker's estimate from each trade's margin rate, "
             + "kept apart from gains. Claim the interest your broker actually charged as a carrying charge.";
 
@@ -91,6 +95,9 @@ public class TaxReportXlsxWriter {
         sheet.note("Generated " + generatedOn);
         sheet.note(TaxReportPdfWriter.DISCLOSURE);
         sheet.note(CRA_VIEW_NOTE);
+        if (cra.usesProvisionalRates()) {
+            sheet.note(PROVISIONAL_RATES_NOTE);
+        }
         sheet.note(PREMIUM_NOTE);
         sheet.note(MARGIN_NOTE);
         sheet.blank();
@@ -276,10 +283,12 @@ public class TaxReportXlsxWriter {
     private static void ratesSheet(Workbook workbook, CraTaxReport cra) {
         Sheet sheet = new Sheet(workbook, "USD-CAD rates");
         sheet.note("Bank of Canada daily USD/CAD (series FXUSDCAD), Canadian dollars per US dollar. Days without a "
-                + "rate use the latest earlier business day. Source: Bank of Canada.");
-        sheet.header("Date", "CAD per USD");
-        cra.ratesUsed().forEach((date, rate) -> sheet.row(date, rate(rate)));
-        sheet.widths(12, 14);
+                + "rate use the latest earlier business day; days after " + cra.ratesAsOf() + ", when this report "
+                + "ran, use the latest published rate. Source: Bank of Canada.");
+        sheet.header("Date", "CAD per USD", "Rate");
+        cra.ratesUsed().forEach((date, rate) -> sheet.row(
+                date, rate(rate), date.isAfter(cra.ratesAsOf()) ? "Provisional: latest published" : "Published"));
+        sheet.widths(12, 14, 28);
     }
 
     private static Cell money(BigDecimal value) {

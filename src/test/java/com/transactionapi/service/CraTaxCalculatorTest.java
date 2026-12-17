@@ -72,12 +72,13 @@ class CraTaxCalculatorTest {
         rates.put(day(2025, 3, 10), new BigDecimal("1.4000"));
 
         CraTaxReport report = CraTaxCalculator.compute(
-                2025, List.of(usd), accounts, OptionOutcomes.infer(List.of(usd)), new UsdCadRates.RateTable(rates));
+                2025, List.of(usd), accounts, OptionOutcomes.infer(List.of(usd)), new UsdCadRates.RateTable(rates, day(2026, 12, 17)));
 
         Disposition sale = report.dispositions().getFirst();
         assertThat(sale.proceedsCad()).isEqualByComparingTo("1540.00");
         assertThat(sale.costCad()).isEqualByComparingTo("1300.00");
         assertThat(sale.gainLossCad()).isEqualByComparingTo("240.00");
+        assertThat(report.usesProvisionalRates()).isFalse();
     }
 
     @Test
@@ -243,7 +244,7 @@ class CraTaxCalculatorTest {
         rates.put(day(2025, 12, 31), new BigDecimal("1.4000"));
 
         CraTaxReport report = CraTaxCalculator.compute(
-                2025, List.of(marginTrade), accounts, OptionOutcomes.infer(List.of(marginTrade)), new UsdCadRates.RateTable(rates));
+                2025, List.of(marginTrade), accounts, OptionOutcomes.infer(List.of(marginTrade)), new UsdCadRates.RateTable(rates, day(2026, 12, 17)));
 
         assertThat(report.marginInterest()).singleElement().satisfies(row -> {
             assertThat(row.year()).isEqualTo(2025);
@@ -418,6 +419,23 @@ class CraTaxCalculatorTest {
                 .isEqualTo(OptionOutcomes.Kind.EXPIRED);
     }
 
+    @Test
+    void aTradeDatedAfterTodayConvertsAtTheLatestPublishedRateProvisionally() {
+        // Logged with a future close date: no rate exists for it yet, so it takes today's (Friday's) rate.
+        Trade usd = trade("MSFT").account(margin).quantity("10").prices("100.00", "110.00")
+                .heldBetween(day(2025, 6, 27), day(2025, 8, 1)).build();
+        NavigableMap<LocalDate, BigDecimal> rates = new TreeMap<>();
+        rates.put(day(2025, 6, 27), new BigDecimal("1.3000"));
+
+        CraTaxReport report = CraTaxCalculator.compute(
+                2025, List.of(usd), accounts, OptionOutcomes.infer(List.of(usd)), new UsdCadRates.RateTable(rates, day(2025, 6, 30)));
+
+        assertThat(report.dispositions().getFirst().proceedsCad()).isEqualByComparingTo("1430.00");
+        assertThat(report.ratesUsed()).containsEntry(day(2025, 8, 1), new BigDecimal("1.3000"));
+        assertThat(report.ratesAsOf()).isEqualTo(day(2025, 6, 30));
+        assertThat(report.usesProvisionalRates()).isTrue();
+    }
+
     private CraTaxReport compute(Integer taxYear, Trade... trades) {
         List<Trade> all = List.of(trades);
         return CraTaxCalculator.compute(taxYear, all, accounts, OptionOutcomes.infer(all), flatUsdRate());
@@ -428,7 +446,7 @@ class CraTaxCalculatorTest {
         for (LocalDate date = day(2024, 1, 1); date.isBefore(day(2026, 1, 1)); date = date.plusDays(1)) {
             rates.put(date, new BigDecimal("1.3500"));
         }
-        return new UsdCadRates.RateTable(rates);
+        return new UsdCadRates.RateTable(rates, day(2026, 12, 17));
     }
 
     private static ReportFixtures.TradeBuilder cad(String symbol) {
