@@ -28,7 +28,6 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.YearMonth;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -56,10 +55,6 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 @Transactional
 public class TradeService {
-
-    private static final BigDecimal OPTION_MULTIPLIER = BigDecimal.valueOf(100);
-    private static final BigDecimal DAYS_IN_YEAR = BigDecimal.valueOf(365);
-    private static final BigDecimal ONE_HUNDRED = BigDecimal.valueOf(100);
 
     private final TradeRepository tradeRepository;
     private final TradeHistoryRepository tradeHistoryRepository;
@@ -978,38 +973,11 @@ public class TradeService {
     }
 
     private BigDecimal calculatePnl(Trade trade) {
-        BigDecimal movement = trade.getExitPrice().subtract(trade.getEntryPrice());
-        if (trade.getDirection() == TradeDirection.SHORT) {
-            movement = movement.negate();
-        }
-        BigDecimal multiplier = trade.getAssetType() == AssetType.OPTION ? OPTION_MULTIPLIER : BigDecimal.ONE;
-        BigDecimal gross = movement.multiply(trade.getQuantity()).multiply(multiplier);
         BigDecimal fees = trade.getFees() != null ? trade.getFees() : BigDecimal.ZERO;
-        BigDecimal marginFee = calculateMarginFeeBefore(trade, trade.getClosedAt());
-        return gross.subtract(fees).subtract(marginFee).setScale(2, RoundingMode.HALF_UP);
-    }
-
-    private BigDecimal calculateMarginFeeBefore(Trade trade, LocalDate endExclusive) {
-        BigDecimal marginRate = trade.getMarginRate();
-        if (marginRate == null || marginRate.compareTo(BigDecimal.ZERO) <= 0) {
-            return BigDecimal.ZERO;
-        }
-        if (trade.getOpenedAt() == null || trade.getClosedAt() == null) {
-            return BigDecimal.ZERO;
-        }
-        LocalDate accrualEnd = trade.getClosedAt().isBefore(endExclusive) ? trade.getClosedAt() : endExclusive;
-        long daysHeld = ChronoUnit.DAYS.between(trade.getOpenedAt(), accrualEnd);
-        if (daysHeld <= 0) {
-            return BigDecimal.ZERO;
-        }
-        BigDecimal notional = toTradeNotional(trade);
-        if (notional == null || notional.compareTo(BigDecimal.ZERO) <= 0) {
-            return BigDecimal.ZERO;
-        }
-        BigDecimal yearFraction = BigDecimal.valueOf(daysHeld)
-                .divide(DAYS_IN_YEAR, 10, RoundingMode.HALF_UP);
-        BigDecimal rate = marginRate.divide(ONE_HUNDRED, 10, RoundingMode.HALF_UP);
-        return notional.multiply(rate).multiply(yearFraction).setScale(2, RoundingMode.HALF_UP);
+        return TradeCalculations.grossPnl(trade)
+                .subtract(fees)
+                .subtract(TradeCalculations.marginInterest(trade))
+                .setScale(2, RoundingMode.HALF_UP);
     }
 
     private BigDecimal sumMarginAccrued(
@@ -1044,7 +1012,7 @@ public class TradeService {
     }
 
     private BigDecimal marginInUsdBefore(Trade trade, LocalDate endExclusive, BigDecimal cadToUsdRate) {
-        return toUsdAmount(trade, calculateMarginFeeBefore(trade, endExclusive), cadToUsdRate);
+        return toUsdAmount(trade, TradeCalculations.marginInterestBefore(trade, endExclusive), cadToUsdRate);
     }
 
     private BigDecimal toUsdAmount(Trade trade, BigDecimal amount, BigDecimal cadToUsdRate) {
@@ -1054,29 +1022,14 @@ public class TradeService {
     }
 
     private BigDecimal toUsdNotional(Trade trade, BigDecimal cadToUsdRate) {
-        if (trade.getEntryPrice() == null || trade.getQuantity() == null) {
+        BigDecimal notional = TradeCalculations.notional(trade);
+        if (notional == null) {
             return null;
         }
-        BigDecimal multiplier = trade.getAssetType() == AssetType.OPTION ? OPTION_MULTIPLIER : BigDecimal.ONE;
-        BigDecimal notional = trade.getEntryPrice()
-                .multiply(trade.getQuantity())
-                .multiply(multiplier)
-                .abs();
         if (trade.getCurrency() == Currency.CAD) {
             return notional.multiply(cadToUsdRate);
         }
         return notional;
-    }
-
-    private BigDecimal toTradeNotional(Trade trade) {
-        if (trade.getEntryPrice() == null || trade.getQuantity() == null) {
-            return null;
-        }
-        BigDecimal multiplier = trade.getAssetType() == AssetType.OPTION ? OPTION_MULTIPLIER : BigDecimal.ONE;
-        return trade.getEntryPrice()
-                .multiply(trade.getQuantity())
-                .multiply(multiplier)
-                .abs();
     }
 
     private static BigDecimal computePnlPercent(BigDecimal totalPnl, BigDecimal totalNotional) {
@@ -1092,7 +1045,7 @@ public class TradeService {
     }
 
     private TradeResponse toResponse(Trade trade) {
-        BigDecimal pnlPercent = computePnlPercent(trade.getRealizedPnl(), toTradeNotional(trade));
+        BigDecimal pnlPercent = computePnlPercent(trade.getRealizedPnl(), TradeCalculations.notional(trade));
         return new TradeResponse(
                 trade.getId(),
                 trade.getSymbol(),
