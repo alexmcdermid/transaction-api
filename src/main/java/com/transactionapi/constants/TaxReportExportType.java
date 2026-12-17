@@ -1,15 +1,14 @@
 package com.transactionapi.constants;
 
 /**
- * Tax report exports. The slug and extension name the downloaded file:
+ * Tax report exports: raw CSVs (transactions and the trade ledger) and computed reports (the Excel workbook
+ * and the PDF). The slug and extension name the downloaded file:
  * {@code tradelog-<year or all-years>-<slug>[-<filters>].<extension>}.
  */
 public enum TaxReportExportType {
+    TRANSACTIONS("transactions", ExportFormat.CSV),
     TRADE_LEDGER("trade-ledger", ExportFormat.CSV),
-    DISPOSITIONS("dispositions", ExportFormat.CSV),
-    ANNUAL_SUMMARY("annual-summary", ExportFormat.CSV),
-    POSITION_SUMMARY("position-summary", ExportFormat.CSV),
-    REPURCHASE_REVIEW("repurchase-review", ExportFormat.CSV),
+    WORKBOOK("workbook", ExportFormat.XLSX),
     PDF_REPORT("report", ExportFormat.PDF);
 
     private final String slug;
@@ -30,6 +29,7 @@ public enum TaxReportExportType {
 
     public enum ExportFormat {
         CSV("csv", "text/csv;charset=UTF-8"),
+        XLSX("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         PDF("pdf", "application/pdf");
 
         private final String fileExtension;

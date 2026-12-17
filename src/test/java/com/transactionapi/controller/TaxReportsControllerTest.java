@@ -27,6 +27,8 @@ import com.transactionapi.repository.TaxYearPassRepository;
 import com.transactionapi.repository.TradeRepository;
 import com.transactionapi.service.TradeService;
 import com.transactionapi.service.UserService;
+import com.transactionapi.service.UsdCadRates;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -37,6 +39,9 @@ import java.util.UUID;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
+import org.dhatim.fastexcel.reader.ReadableWorkbook;
+import org.dhatim.fastexcel.reader.Row;
+import org.dhatim.fastexcel.reader.Sheet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -83,6 +88,9 @@ class TaxReportsControllerTest {
 
     @Autowired
     private UserService userService;
+
+    @Autowired
+    private UsdCadRates usdCadRates;
 
     @BeforeEach
     void clearReportUsers() {
@@ -330,7 +338,7 @@ class TaxReportsControllerTest {
         postSummary(ADMIN, unknownFilters)
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.message").value("Account access denied"));
-        postExport(ADMIN, "{\"reportType\":\"DISPOSITIONS\",\"filters\":" + foreignFilters + "}")
+        postExport(ADMIN, "{\"reportType\":\"TRANSACTIONS\",\"filters\":" + foreignFilters + "}")
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.message").value("Account access denied"));
     }
@@ -340,13 +348,12 @@ class TaxReportsControllerTest {
     void exportsDownloadAsUncachedCsvAttachments(TaxReportExportType reportType) throws Exception {
         recordWin(ADMIN, "AAPL", null, LocalDate.of(TAX_YEAR, 4, 1));
 
-        boolean pdf = reportType == TaxReportExportType.PDF_REPORT;
         byte[] body = postExport(ADMIN, "{\"reportType\":\"" + reportType.name() + "\",\"filters\":" + YEAR_FILTER + "}")
                 .andExpect(status().isOk())
-                .andExpect(content().contentType(pdf ? "application/pdf" : "text/csv;charset=UTF-8"))
+                .andExpect(content().contentType(reportType.format().contentType()))
                 .andExpect(header().stringValues(
                         HttpHeaders.CONTENT_DISPOSITION,
-                        "attachment; filename=\"tradelog-2025-" + reportType.slug() + (pdf ? ".pdf" : ".csv") + "\""
+                        "attachment; filename=\"tradelog-2025-" + reportType.slug() + "." + reportType.format().fileExtension() + "\""
                 ))
                 .andExpect(header().stringValues("X-Content-Type-Options", "nosniff"))
                 .andExpect(header().stringValues(HttpHeaders.CACHE_CONTROL, "no-store"))
@@ -355,11 +362,10 @@ class TaxReportsControllerTest {
                 .getContentAsByteArray();
 
         String expectedStart = switch (reportType) {
+            case TRANSACTIONS -> "transaction_id,trade_id,date,action,";
             case TRADE_LEDGER -> "trade_id,account_id,account_name,";
-            case DISPOSITIONS -> "trade_id,description,symbol,";
-            case ANNUAL_SUMMARY -> "section,key,label,";
-            case POSITION_SUMMARY -> "symbol,instrument,direction,";
-            case REPURCHASE_REVIEW -> "loss_trade_id,symbol,loss_closed_on,";
+            // An .xlsx file is a zip archive.
+            case WORKBOOK -> "PK";
             case PDF_REPORT -> "%PDF-";
         };
         assertThat(new String(body, StandardCharsets.UTF_8)).startsWith(expectedStart);
@@ -386,7 +392,7 @@ class TaxReportsControllerTest {
                 null, LocalDate.of(2025, 6, 16), LocalDate.of(2025, 6, 20));
 
         List<CSVRecord> ledger = parseCsv(exportCsv(ADMIN, TRADE_LEDGER_EXPORT));
-        List<CSVRecord> review = parseCsv(exportCsv(ADMIN, "{\"reportType\":\"REPURCHASE_REVIEW\"}"));
+        List<Row> review = workbookSheet(ADMIN, "{}", "Repurchase review", "Loss trade ID");
 
         assertThat(ledger).extracting(record -> record.get("trade_id")).containsExactly(ownLoss.id().toString());
         assertThat(review).isEmpty();
@@ -394,8 +400,8 @@ class TaxReportsControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.tradeCount").value(1))
                 .andExpect(jsonPath("$.repurchaseFlagCount").value(0));
-        assertThat(parseCsv(exportCsv(OTHER_ADMIN, "{\"reportType\":\"REPURCHASE_REVIEW\"}")))
-                .extracting(record -> record.get("loss_trade_id"), record -> record.get("match_trade_id"))
+        assertThat(workbookSheet(OTHER_ADMIN, "{}", "Repurchase review", "Loss trade ID"))
+                .extracting(row -> row.getCellAsString(0).orElseThrow(), row -> row.getCellAsString(6).orElseThrow())
                 .containsExactly(tuple(otherLoss.id().toString(), otherRebuy.id().toString()));
     }
 
@@ -485,20 +491,19 @@ class TaxReportsControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.tradeCount").value(1))
                 .andExpect(jsonPath("$.repurchaseFlagCount").value(1));
-        List<CSVRecord> review = parseCsv(exportCsv(ADMIN,
-                "{\"reportType\":\"REPURCHASE_REVIEW\",\"filters\":" + ibkrIn2025 + "}"));
+        List<Row> review = workbookSheet(ADMIN, ibkrIn2025, "Repurchase review", "Loss trade ID");
 
-        assertThat(review).singleElement().satisfies(record -> {
-            assertThat(record.get("loss_trade_id")).isEqualTo(decemberLoss.id().toString());
-            assertThat(record.get("loss_amount")).isEqualTo("-100.00");
-            assertThat(record.get("loss_account_name")).isEqualTo("IBKR");
-            assertThat(record.get("match_trade_id")).isEqualTo(januaryRebuy.id().toString());
-            assertThat(record.get("match_opened_on")).isEqualTo("2026-01-10");
-            assertThat(record.get("match_account_name")).isEqualTo("TFSA");
-            assertThat(record.get("match_account_tax_free")).isEqualTo("true");
-            assertThat(record.get("days_from_loss")).isEqualTo("21");
-            assertThat(record.get("possible_same_position")).isEqualTo("false");
-        });
+        assertThat(review).hasSize(1);
+        Row pair = review.getFirst();
+        assertThat(pair.getCellAsString(0)).contains(decemberLoss.id().toString());
+        assertThat(pair.getCellAsNumber(4).orElseThrow()).isEqualByComparingTo("-100.00");
+        assertThat(pair.getCellAsString(5)).contains("IBKR");
+        assertThat(pair.getCellAsString(6)).contains(januaryRebuy.id().toString());
+        assertThat(pair.getCellAsDate(9).orElseThrow().toLocalDate()).isEqualTo(LocalDate.of(2026, 1, 10));
+        assertThat(pair.getCellAsString(10)).contains("TFSA");
+        assertThat(pair.getCellAsBoolean(11)).contains(true);
+        assertThat(pair.getCellAsNumber(12).orElseThrow()).isEqualByComparingTo("21");
+        assertThat(pair.getCellAsBoolean(13)).contains(false);
     }
 
     @Test
@@ -512,8 +517,8 @@ class TaxReportsControllerTest {
         TradeResponse rebuy2025 = recordStock(ADMIN, "MSFT", Currency.USD, TradeDirection.LONG, "100.00", "104.00",
                 null, LocalDate.of(2025, 8, 25), LocalDate.of(2025, 9, 30));
 
-        assertThat(parseCsv(exportCsv(ADMIN, "{\"reportType\":\"REPURCHASE_REVIEW\"}")))
-                .extracting(record -> record.get("loss_trade_id"), record -> record.get("match_trade_id"))
+        assertThat(workbookSheet(ADMIN, "{}", "Repurchase review", "Loss trade ID"))
+                .extracting(row -> row.getCellAsString(0).orElseThrow(), row -> row.getCellAsString(6).orElseThrow())
                 .containsExactly(
                         tuple(loss2023.id().toString(), rebuy2023.id().toString()),
                         tuple(loss2025.id().toString(), rebuy2025.id().toString())
@@ -521,6 +526,43 @@ class TaxReportsControllerTest {
         postSummary(ADMIN, null)
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.repurchaseFlagCount").value(2));
+    }
+
+    @Test
+    void transactionsKeepOnlyTheRowsDatedInTheTaxYear() throws Exception {
+        TradeResponse acrossYearEnd = recordStock(ADMIN, "AAPL", Currency.USD, TradeDirection.LONG, "100.00", "110.00", null,
+                LocalDate.of(2024, 12, 20), LocalDate.of(2025, 1, 10));
+
+        assertThat(parseCsv(exportCsv(ADMIN, "{\"reportType\":\"TRANSACTIONS\",\"filters\":{\"taxYear\":2024}}")))
+                .extracting(record -> record.get("transaction_id"), record -> record.get("action"))
+                .containsExactly(tuple(acrossYearEnd.id() + "-open", "BUY"));
+        assertThat(parseCsv(exportCsv(ADMIN, "{\"reportType\":\"TRANSACTIONS\",\"filters\":{\"taxYear\":2025}}")))
+                .extracting(record -> record.get("transaction_id"), record -> record.get("action"))
+                .containsExactly(tuple(acrossYearEnd.id() + "-close", "SELL"));
+        assertThat(parseCsv(exportCsv(ADMIN, "{\"reportType\":\"TRANSACTIONS\"}"))).hasSize(2);
+    }
+
+    @Test
+    void theWorkbookConvertsToCadAtTheBankOfCanadaRateOfEachDate() throws Exception {
+        TradeResponse usdSale = recordStock(ADMIN, "MSFT", Currency.USD, TradeDirection.LONG, "100.00", "110.00", null,
+                LocalDate.of(2025, 3, 3), LocalDate.of(2025, 3, 10));
+        UsdCadRates.RateTable rates = usdCadRates.load();
+        BigDecimal expectedProceeds = new BigDecimal("1100.00").multiply(rates.cadPerUsdOn(LocalDate.of(2025, 3, 10)))
+                .setScale(2, java.math.RoundingMode.HALF_UP);
+        BigDecimal expectedCost = new BigDecimal("1000.00").multiply(rates.cadPerUsdOn(LocalDate.of(2025, 3, 3)))
+                .setScale(2, java.math.RoundingMode.HALF_UP);
+
+        List<Row> gains = workbookSheet(ADMIN, YEAR_FILTER, "CRA gains", "Date");
+
+        assertThat(gains).singleElement().satisfies(sale -> {
+            assertThat(sale.getCellAsString(11)).contains(usdSale.id().toString());
+            assertThat(sale.getCellAsNumber(5).orElseThrow()).isEqualByComparingTo(expectedProceeds);
+            assertThat(sale.getCellAsNumber(6).orElseThrow()).isEqualByComparingTo(expectedCost);
+            assertThat(sale.getCellAsNumber(10).orElseThrow()).isEqualByComparingTo(expectedProceeds.subtract(expectedCost));
+        });
+        assertThat(workbookSheetNames(ADMIN, YEAR_FILTER)).containsExactly(
+                "Summary", "CRA gains", "CRA cost ledger", "Superficial losses", "Option premiums", "Margin interest",
+                "Lot view", "Positions", "Tracker summary", "Repurchase review", "USD-CAD rates");
     }
 
     @Test
@@ -611,6 +653,36 @@ class TaxReportsControllerTest {
                 .andReturn()
                 .getResponse()
                 .getContentAsString(StandardCharsets.UTF_8);
+    }
+
+    private byte[] exportWorkbook(String authId, String filters) throws Exception {
+        return postExport(authId, "{\"reportType\":\"WORKBOOK\",\"filters\":" + filters + "}")
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray();
+    }
+
+    /** The data rows of one workbook sheet: every row below the one whose first cell is {@code firstHeader}. */
+    private List<Row> workbookSheet(String authId, String filters, String sheetName, String firstHeader) throws Exception {
+        try (ReadableWorkbook workbook = new ReadableWorkbook(new ByteArrayInputStream(exportWorkbook(authId, filters)))) {
+            List<Row> rows = workbook.getSheets()
+                    .filter(sheet -> sheet.getName().equals(sheetName))
+                    .findFirst()
+                    .orElseThrow()
+                    .read();
+            int header = 0;
+            while (!rows.get(header).getCellAsString(0).orElse("").equals(firstHeader)) {
+                header++;
+            }
+            return rows.subList(header + 1, rows.size());
+        }
+    }
+
+    private List<String> workbookSheetNames(String authId, String filters) throws Exception {
+        try (ReadableWorkbook workbook = new ReadableWorkbook(new ByteArrayInputStream(exportWorkbook(authId, filters)))) {
+            return workbook.getSheets().map(Sheet::getName).toList();
+        }
     }
 
     private static List<CSVRecord> parseCsv(String csv) throws IOException {

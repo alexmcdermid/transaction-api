@@ -36,7 +36,8 @@ class TaxReportPdfWriterTest {
         TaxReportSummaryResponse summary = TaxReportService.buildSummary(
                 2025, List.of(marginStock, shortCall), List.of(marginStock), reportAccounts, 1);
 
-        byte[] pdf = writer.report(summary, "2025 · All accounts · AAPL, MSFT", GENERATED_ON);
+        byte[] pdf = writer.report(summary, cra(2025, List.of(marginStock, shortCall)), "2025 · All accounts · AAPL, MSFT",
+                GENERATED_ON);
 
         assertThat(new String(pdf, 0, 5, StandardCharsets.US_ASCII)).isEqualTo("%PDF-");
         String text = text(pdf);
@@ -47,6 +48,8 @@ class TaxReportPdfWriterTest {
                 .contains("They are not official tax slips")
                 .contains("Totals")
                 .contains("Margin interest accrued in 2025")
+                .contains("CRA view by tax year (CAD)")
+                .contains("Net capital gain (Schedule 3)")
                 .contains("Positions")
                 .contains("AAPL Call Short USD 1 2 1.10 3.10 220.00 620.00 0.00 400.00 400.00 200.00 0.0")
                 .contains("By month")
@@ -57,10 +60,11 @@ class TaxReportPdfWriterTest {
 
     @Test
     void allYearsReportBreaksDownByYear() throws IOException {
-        TaxReportSummaryResponse summary = TaxReportService.buildSummary(
-                null, List.of(trade("AAPL").build()), List.of(), reportAccounts, 0);
+        Trade apple = trade("AAPL").build();
+        TaxReportSummaryResponse summary = TaxReportService.buildSummary(null, List.of(apple), List.of(), reportAccounts, 0);
 
-        String text = text(writer.report(summary, "All years · All accounts · All symbols", GENERATED_ON));
+        String text = text(writer.report(summary, cra(null, List.of(apple)), "All years · All accounts · All symbols",
+                GENERATED_ON));
 
         assertThat(text).contains("By year").doesNotContain("By month").doesNotContain("Repurchase review");
     }
@@ -69,7 +73,7 @@ class TaxReportPdfWriterTest {
     void reportWithoutTradesSaysSo() throws IOException {
         TaxReportSummaryResponse summary = TaxReportService.buildSummary(2025, List.of(), List.of(), reportAccounts, 0);
 
-        String text = text(writer.report(summary, "2025 · All accounts · NVDA", GENERATED_ON));
+        String text = text(writer.report(summary, cra(2025, List.of()), "2025 · All accounts · NVDA", GENERATED_ON));
 
         assertThat(text).contains("No closed trades match these filters.").doesNotContain("Positions");
     }
@@ -79,6 +83,16 @@ class TaxReportPdfWriterTest {
         assertThat(TaxReportPdfWriter.money(new BigDecimal("-1980.1"))).isEqualTo("-1,980.10");
         assertThat(TaxReportPdfWriter.price(new BigDecimal("2.5"))).isEqualTo("2.50");
         assertThat(TaxReportPdfWriter.price(new BigDecimal("0.0125"))).isEqualTo("0.0125");
+    }
+
+    /** The CRA view of the same trades at a flat 1.35 CAD per USD. */
+    private CraTaxReport cra(Integer taxYear, List<Trade> trades) {
+        java.util.NavigableMap<LocalDate, BigDecimal> rates = new java.util.TreeMap<>();
+        for (LocalDate date = LocalDate.of(2024, 1, 1); date.isBefore(LocalDate.of(2026, 1, 1)); date = date.plusDays(1)) {
+            rates.put(date, new BigDecimal("1.3500"));
+        }
+        return CraTaxCalculator.compute(taxYear, trades, reportAccounts, OptionOutcomes.infer(trades),
+                new UsdCadRates.RateTable(rates));
     }
 
     private static String text(byte[] pdf) throws IOException {

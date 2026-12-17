@@ -1,9 +1,17 @@
 # Tax Reports
 
-Tax reports summarize a user's closed trades, round them up per position, and export them as CSV
-files for an accountant or as a PDF report. A report can cover one tax year or all years, and can be
-narrowed to some accounts, some symbols, or both: for example one ticker in one year gives its average
-buy and sell prices, premium collected on short calls, and margin interest for that year.
+Tax reports summarize a user's closed trades, round them up per position, and export them. Exports
+are split in two:
+
+- **Raw CSVs** (`TRANSACTIONS`, `TRADE_LEDGER`): the recorded data, filterable by year, account and
+  ticker, with nothing computed beyond each row's own arithmetic.
+- **Computed reports** (`WORKBOOK` as Excel, `PDF_REPORT`): the tracker's figures in each trade's
+  currency, next to a **CRA view** in Canadian dollars with pooled average cost, realized gains by tax
+  year, superficial losses, option premiums and margin interest.
+
+A report can cover one tax year or all years, and can be narrowed to some accounts, some symbols, or
+both: for example one ticker in one year gives its average buy and sell prices, premium collected on
+short calls, and margin interest for that year.
 
 **Access:** the tax year overview is free for every signed-in user. Summaries and exports need a
 `PAID` tax year pass for the requested year, bought through Stripe (see
@@ -202,31 +210,29 @@ yearly margin stat:
 ## `POST /api/v1/reports/exports`
 
 ```json
-{ "reportType": "TRADE_LEDGER", "filters": { "taxYear": 2025 }, "includeNotes": false }
+{ "reportType": "TRANSACTIONS", "filters": { "taxYear": 2025, "symbols": ["AAPL"] }, "includeNotes": false }
 ```
 
-- `reportType` is required: `TRADE_LEDGER`, `DISPOSITIONS`, `ANNUAL_SUMMARY`, `POSITION_SUMMARY`,
-  `REPURCHASE_REVIEW` (CSV), or `PDF_REPORT`.
-- `REPURCHASE_REVIEW` answers `422` when it would list more than 100,000 (loss, match) pairs, which a
-  dense single-ticker history can reach; narrow it by year, account or symbol. The summary's
-  `repurchaseFlagCount` is counted without building the pairs, so it has no limit.
+- `reportType` is required: `TRANSACTIONS` or `TRADE_LEDGER` (CSV), `WORKBOOK` (Excel), or
+  `PDF_REPORT`.
 - `filters` is optional (shape above); none exports every year.
 - `includeNotes` only affects `TRADE_LEDGER`. It is a `Boolean`, so omitted or `null` means `false`.
   It is not a primitive because Jackson 3 fails on `null` primitives (`FAIL_ON_NULL_FOR_PRIMITIVES`
   is on by default).
-- Response `200`, `Content-Type: text/csv;charset=UTF-8` (or `application/pdf` for `PDF_REPORT`),
-  `Content-Disposition: attachment; filename="..."`, `X-Content-Type-Options: nosniff`,
-  `Cache-Control: no-store`. The body is the file whatever the `Accept` header asks for.
+- Response `200`, `Content-Disposition: attachment; filename="..."`, `X-Content-Type-Options: nosniff`,
+  `Cache-Control: no-store`, and the format's `Content-Type`: `text/csv;charset=UTF-8`,
+  `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` or `application/pdf`. The body
+  is the file whatever the `Accept` header asks for.
 - The frontend calls the API cross-origin, so CORS exposes `Content-Disposition`
   (`Access-Control-Expose-Headers`, set in both `SecurityConfig` and `CorsConfig`) for it to read the
   filename.
-- A valid empty result returns the header row only.
+- A valid empty CSV is the header row only.
 
 ### Filenames
 
-`tradelog-<year or all-years>-<slug>[-<filters>].<csv|pdf>`, so exports for different accounts or
-symbols don't overwrite each other in a downloads folder. Slugs: `trade-ledger`, `dispositions`,
-`annual-summary`, `position-summary`, `repurchase-review`, and `report` (PDF).
+`tradelog-<year or all-years>-<slug>[-<filters>].<csv|xlsx|pdf>`, so exports for different accounts
+or symbols don't overwrite each other in a downloads folder. Slugs: `transactions`, `trade-ledger`,
+`workbook` and `report`.
 
 The filter suffix lists, in order: up to two selected account names (lower-case), `unassigned`, up to
 three symbols, then any asset type, currency and direction filters (lower-case). Names keep ASCII
@@ -234,25 +240,51 @@ letters and digits joined by hyphens, with accents dropped; an account name with
 `account`. Three or more accounts become `<n>-accounts`, four or more symbols `<n>-symbols`, and a
 suffix over 60 characters becomes `filtered`. Examples:
 
-- `tradelog-2025-trade-ledger.csv`
-- `tradelog-2025-dispositions-ibkr-margin-AAPL.csv`
-- `tradelog-all-years-annual-summary-tfsa-unassigned.csv`
-- `tradelog-2024-repurchase-review-3-accounts-4-symbols-option.csv`
+- `tradelog-2025-transactions.csv`
+- `tradelog-2025-trade-ledger-ibkr-margin-AAPL.csv`
+- `tradelog-all-years-workbook-tfsa-unassigned.xlsx`
+- `tradelog-2024-report-3-accounts-4-symbols-option.pdf`
 
-### CSV rules, shared by every export
+### CSV rules, shared by both raw exports
 
 - Use Apache Commons CSV (`CSVFormat.DEFAULT`, CRLF records). Never hand-roll quoting.
-- **Formula injection:** text cells (symbols, account names, notes, descriptions, labels) starting
-  with `=`, `+`, `-`, `@`, tab, CR, or LF get a leading `'`. Only the first character is checked.
-  Numeric cells are written as plain decimals and are never prefixed.
+- **Formula injection:** text cells (symbols, account names, notes) starting with `=`, `+`, `-`,
+  `@`, tab, CR, or LF get a leading `'`. Only the first character is checked. Numeric cells are
+  written as plain decimals and are never prefixed.
 - Decimals use `BigDecimal.toPlainString()`, so there is no exponent notation and no locale
-  grouping. Money has 2 decimals (`HALF_UP`), except the ledger's exact `gross_pnl`. Quantities, prices, strikes, and margin rates
-  drop trailing zeros, e.g. `100`, `1.1`, `150`. Dates use ISO `yyyy-MM-dd` and instants ISO-8601
-  UTC. Booleans are `true`/`false`, blank when unknown.
+  grouping. Money has 2 decimals (`HALF_UP`), except exact amounts (`gross_pnl`, `gross_amount`),
+  which keep every decimal with at least 2. Quantities, prices, strikes and margin rates drop
+  trailing zeros, e.g. `100`, `1.1`, `150`. Dates use ISO `yyyy-MM-dd` and instants ISO-8601 UTC.
+  Booleans are `true`/`false`, blank when unknown.
 - UTF-8 without a byte order mark.
 - No auth ids, emails or internal user ids. Never log CSV contents or notes.
 
-### `TRADE_LEDGER`: every filtered closed trade, as recorded
+### `TRANSACTIONS` (CSV): both sides of every round trip
+
+```text
+transaction_id,trade_id,date,action,account_id,account_name,account_tax_free,symbol,asset_type,
+option_type,strike_price,expiry_date,currency,quantity,price,multiplier,gross_amount,fees,
+related_trade_id
+```
+
+A trade records one closed round trip, so each gives two rows: `<trade_id>-open` on `opened_at` and
+`<trade_id>-close` on `closed_at`. Rows sort by date, opening rows before closing rows on a day, then
+by trade id. With a tax year, only rows dated in that year are listed: a trade opened in December and
+closed in January has its opening row in one year's file and its closing row in the next.
+
+- `action`: shares `BUY` / `SELL` (long) or `SELL_SHORT` / `BUY_TO_COVER` (short); options
+  `BUY_TO_OPEN` / `SELL_TO_CLOSE` or `SELL_TO_OPEN` / `BUY_TO_CLOSE`. An option's close is
+  `EXPIRED` or `ASSIGNED` instead when inferred (see below).
+- `gross_amount` = `price * quantity * multiplier`, exact.
+- `fees`: the round trip's one recorded fee, on the closing row; `0.00` on the opening row.
+- `related_trade_id`: on an `ASSIGNED` row, the share trade the option settled into.
+- **Inferring expiries and assignments.** Trades store no close reason. An option closed at a price of
+  `0` is `ASSIGNED` when a share trade in the same account settles it at the strike on the option's
+  close date: a written call when shares are sold at the strike that day, a written put when shares
+  are bought at the strike that day. Otherwise it is `EXPIRED`. Bought options are never read as
+  exercised.
+
+### `TRADE_LEDGER` (CSV): every filtered closed trade, as recorded
 
 ```text
 trade_id,account_id,account_name,account_tax_free,symbol,asset_type,option_type,strike_price,
@@ -270,84 +302,71 @@ opened_at,closed_at,gross_pnl,recorded_realized_pnl,notes,created_at,updated_at
 - Unassigned trades have a blank `account_id`, `account_name` `Unassigned`, and `account_tax_free`
   `false`.
 
-### `DISPOSITIONS`: proceeds and cost per closed trade, taxable accounts only
+### `WORKBOOK` (Excel): the computed report
 
-Schedule 3 / Form 8949 style input for an accountant. Trades in tax-free accounts are excluded.
-Unassigned trades are included.
+One `.xlsx` with these sheets. Numbers are real numbers with a display format (money `#,##0.00`,
+prices up to 4 decimals, rates 4 decimals, dates `yyyy-mm-dd`), so they sum and sort; text is always
+text, never a formula.
 
-```text
-trade_id,description,symbol,asset_type,position,quantity,opened_on,closed_on,currency,
-proceeds,cost,outlays_and_expenses,gain_loss,account_name
-```
-
-- `description`: stocks `"<qty> <SYMBOL>"`, e.g. `100 AAPL`. Options
-  `"<qty> <SYMBOL> <expiry> <strike> <CALL|PUT>"`, e.g. `2 AAPL 2025-03-21 150 CALL`.
-- `LONG`: `proceeds = exit * qty * multiplier`, `cost = entry * qty * multiplier`.
-- `SHORT`: `proceeds = entry * qty * multiplier`, `cost = exit * qty * multiplier`.
-- `proceeds` and `cost` are rounded to 2 decimals, `HALF_UP`.
-- `outlays_and_expenses` = recorded fees. A trade records a single fee amount, so buying and selling
-  commissions both land here instead of being split between `cost` and outlays; the gain is the same
-  either way.
-- `gain_loss` = `proceeds - cost - outlays_and_expenses`, so every row foots exactly.
-- Estimated margin interest is left out. It is a cost of borrowing, not of the sale, and an estimate
-  besides; `ANNUAL_SUMMARY` reports it per tax year. So `gain_loss` = recorded realized P/L +
-  estimated margin interest, give or take 0.01 from rounding `proceeds` and `cost` separately.
-
-### `ANNUAL_SUMMARY`: the summary sections as one long-format CSV
-
-```text
-section,key,label,currency,tax_free,trade_count,winning_trades,losing_trades,gains,losses,fees,
-margin_interest,net_realized_pnl
-```
-
-`section` is `TOTAL`, `YEAR`, `MONTH`, `ACCOUNT`, `SYMBOL`, `ASSET_TYPE`, `TAX_TREATMENT`, then
-`MARGIN_INTEREST_ACCRUED`, in that order with the same rows and ordering as the JSON summary.
-`MARGIN_INTEREST_ACCRUED` rows have key `<year>` (or `ALL`), label `Margin interest accrued in <year>`
-(or `Margin interest accrued, all years`), and fill only `currency`, `trade_count` and
-`margin_interest`.
-
-### `POSITION_SUMMARY`: the position round-ups
-
-```text
-symbol,instrument,direction,currency,trade_count,winning_trades,losing_trades,quantity,
-average_buy_price,average_sell_price,total_bought,total_sold,fees,margin_interest,net_realized_pnl,
-average_net_pnl_per_trade,average_net_pnl_per_unit,average_days_held
-```
-
-The JSON `positions` rows, in the same order. Prices and quantity drop trailing zeros; money has 2
-decimals.
-
-### `REPURCHASE_REVIEW`: losses with a same-symbol position opened within 30 days
-
-The review list is meant for someone checking superficial loss (CRA) or wash sale (IRS) exposure.
-**No adjustments are applied.**
-
-```text
-loss_trade_id,symbol,loss_closed_on,loss_currency,loss_amount,loss_account_name,match_trade_id,
-match_asset_type,match_direction,match_opened_on,match_account_name,match_account_tax_free,
-days_from_loss,possible_same_position
-```
-
-- **Loss trades** pass the filters (tax year included), sit in a taxable account (unassigned counts
-  as taxable), and have recorded realized P/L `< 0`.
-- **Matches** come from all of the caller's trades, in any account including tax-free ones, with
-  report filters **ignored**. A match has the same symbol, a different trade id, and
-  `opened_at` within `[loss.closed_at - 30 days, loss.closed_at + 30 days]` inclusive. The window
-  crosses year boundaries.
-- `days_from_loss` = `match.opened_at - loss.closed_at` in days, signed.
-- `possible_same_position` = the match has the same `opened_at`, account (including both
-  unassigned), and direction as the loss trade. This usually means one position closed in parts.
-- One row per (loss, match) pair, sorted by loss `closed_at`, loss id, match `opened_at`, match id.
-  Losses without matches are omitted.
+| Sheet | Contents |
+| --- | --- |
+| Summary | What it covers, the disclosure and CRA notes, the **CRA view by tax year** (proceeds, cost, outlays, gains, losses, superficial losses denied, net capital gain for Schedule 3, the tracker's lot view net, their difference, option premiums net, margin interest), and the tracker's totals in recorded currency. |
+| CRA gains | Every taxable disposition in CAD: shares (pooled cost), short sales, options. |
+| CRA cost ledger | Per symbol, one row per pooled share transaction with shares held, total cost and average cost after it; an opening balance row for a single year. |
+| Superficial losses | Every losing share sale with shares bought within 30 days, shares held after day 30, the denied amount and where it went. |
+| Option premiums | Every written option: premium, cost to close, fees, net, outcome (bought back, expired, assigned) and whether it was written in an earlier year. |
+| Margin interest | Estimated interest per year and currency, in CAD at the year's average rate. |
+| Lot view | The tracker's per-trade lots in recorded currency and in CAD, tax-free accounts included and flagged. |
+| Positions | The position round-ups (`positions` in the summary). |
+| Tracker summary | The summary sections: total, year, month, account, symbol, asset type, tax treatment. |
+| Repurchase review | Taxable losses paired with same-symbol positions (any instrument) opened within 30 days. Past 100,000 pairs it is a note asking to narrow the filters. |
+| USD-CAD rates | The Bank of Canada rates the CRA view used. |
 
 ### `PDF_REPORT`: the summary as a printable report
 
-A landscape Letter PDF (OpenPDF) with the same numbers as the JSON summary: what the report covers
-(year, accounts, symbols, other filters), trade count and close-date range, the disclosure, totals per
-currency, margin interest accrued, the position round-ups, by year (all years) or by month (one year),
-by account, taxable vs tax-free, and the repurchase review count. Tables repeat their header row on
-each page. Text uses the built-in Helvetica (Windows-1252), so characters outside it, such as CJK
-account names, do not render.
+A landscape Letter PDF (OpenPDF) with: what the report covers (year, accounts, symbols, other
+filters), trade count and close-date range, the disclosure, totals per currency, margin interest
+accrued, the **CRA view by tax year** in CAD with its notes, the position round-ups, by year (all
+years) or by month (one year), by account, taxable vs tax-free, and the repurchase review count. Tables
+repeat their header row on each page. Text uses the built-in Helvetica (Windows-1252), so characters
+outside it, such as CJK account names, do not render.
+
+## CRA view
+
+The workbook and PDF compute a CRA-style view of the caller's **taxable** trades (tax-free accounts are
+excluded; unassigned trades count as taxable). It is an aid for an accountant, not a tax filing.
+
+- **Currency.** Every amount is converted to CAD at the Bank of Canada daily USD/CAD rate (series
+  `FXUSDCAD`) of its own date: purchases at the buy date, sales at the sale date. A day without a rate
+  (weekend, holiday) uses the latest earlier business day, up to 7 days back; a longer gap answers
+  `422`. History since 2017 ships in `src/main/resources/fx/bank-of-canada-usd-cad.csv` (source: Bank
+  of Canada); later days come from the app's daily rate feed in `exchange_rates`. Refresh the file
+  from `https://www.bankofcanada.ca/valet/observations/FXUSDCAD/json?start_date=2017-01-01` when the
+  feed has gaps.
+- **Scope.** Cost is pooled across accounts and superficial losses look at every account and past the
+  year end, so the CRA view reads every trade of the symbols in scope, in every year. Only the symbol
+  filter narrows it; account, asset type, currency and direction filters don't apply.
+- **Shares (long)** are pooled per symbol at average cost (adjusted cost base). A sale's gain is
+  proceeds - average cost of the shares sold - fees. Same-day buys are processed before sales.
+- **Superficial loss.** Each losing share sale is checked against shares of the symbol bought from 30
+  days before to 30 days after it, and held at the end of day 30, in any account including tax-free
+  ones. Denied = `loss * min(sold, bought, held) / sold`. The part matching shares held in taxable
+  accounts is added to the pool's cost (when the pool is empty, at the repurchase); the part matching
+  tax-free accounts is lost. Allowable gain or loss = gain or loss + denied.
+- **Short sales** are each their own disposition when covered: proceeds at the short sale's date,
+  cost at the cover's date. They are not checked for superficial losses.
+- **Options** are each their own disposition when closed. A written option is recognized net at close
+  (premium - cost to close - fees), as the tracker records it. Under s.49(1) of the Income Tax Act a
+  premium belongs to the year the option was written, so options written in an earlier year than they
+  closed are flagged for the accountant. An **assigned written call** adds its premium to the proceeds
+  of the share sale it settled into, and an **assigned written put** takes its premium off the cost of
+  the shares bought; its fees follow the premium.
+- **Margin interest** is the tracker's estimate (entry notional * rate * days held / 365) accrued in
+  each year, converted at the year's average Bank of Canada rate, and kept on its own line: it is not
+  netted into gains. Claim what your broker actually charged.
+- **Lot view.** The tracker treats each recorded round trip as its own lot. The workbook shows both;
+  they can disagree per sale (pooled average cost, superficial losses) even when the year totals match.
+  The pooled view is the one to file with.
 
 ## Copy guardrails (UI and docs)
 
@@ -359,18 +378,30 @@ account names, do not render.
   > Exports summarize trades recorded in tradelog. They are not official tax slips, tax filings,
   > or tax advice. Amounts are in each trade's recorded currency, with no exchange-rate conversion.
 
+  The CRA view's notes add that its figures are in CAD.
+
 ## Known limitations
 
+- **Round trips, not fills.** Trades record one entry and one exit, so partial fills, adds to a
+  position and partial closes only appear as separate trades. Positions that are still open aren't
+  recorded at all, so they are missing from pooled cost and from superficial-loss holdings.
+- **Fees** are recorded once per round trip and applied at the close, not split between purchase cost
+  and sale outlays. Gains over a position's life are the same; a year boundary can shift them.
+- **Assignments are inferred** from same-day share trades at the strike, in the same account.
+  Exercises of bought options aren't inferred.
+- **Capital vs business income.** The CRA view assumes trades are on capital account. Frequent trading
+  can make gains business income instead, which changes how they're reported.
+- **Affiliated persons.** Superficial losses only look at the caller's own accounts, not a spouse's or
+  a corporation's.
 - **Formula-injection guard:** it checks the leading character only. Every text cell is the account
   owner's own data, so a crafted value can only reach that owner's spreadsheet.
 - **No UTF-8 BOM:** Excel can mis-decode non-ASCII text, such as accented account names, when it
-  opens the file directly. Importing the file as UTF-8 works.
+  opens a CSV directly. Importing the file as UTF-8 works.
 - **Trade date, not settlement date:** the tax year follows each trade's `closed_at` date, and
   trades store no settlement date. CRA places a disposition in the year it settles (T+1), so a trade
   closed on the last trading day of December can belong to the next CRA tax year.
 - **Deleting an account** unassigns its trades (`ON DELETE SET NULL`), and unassigned trades count as
-  taxable. Deleting a tax-free account therefore moves its trades into `DISPOSITIONS` and the taxable
-  totals.
+  taxable. Deleting a tax-free account therefore moves its trades into the taxable totals.
 - **Year list:** the overview lists years with a closed trade. A year whose only activity is margin
   accrual on a position closed later (opened in 2024, closed in 2025) is not listed, though a 2024
   summary request still reports that accrual.
@@ -380,8 +411,6 @@ account names, do not render.
 ## Not done yet
 
 - **All-years reports for paying users:** a pass covers one year, so all years stays admin-only.
-- **FX conversion** (for example, USD trades in CAD at Bank of Canada daily rates). Prod has no
-  egress, and `exchange_rates` only has history from when the app started persisting rates.
-- **Adjusted cost base across lots, assignments, exercises, corporate actions, transfers.** The
-  `Trade` model records closed round trips only.
+- **Close reasons on trades** (closed, expired, assigned, exercised), if inference turns out wrong.
+- **Corporate actions, transfers in kind, and other currencies** than USD and CAD.
 - **Saved or custom report definitions.**

@@ -32,7 +32,7 @@
 - `POST /api/v1/billing/tax-year-passes/{taxYear}/checkout` — returns the Stripe Payment Link URL for that tax year
 - `GET /api/v1/reports/tax-years` — tax years with closed trades, each year's symbols, pass status and whether checkout is available (free)
 - `POST /api/v1/reports/summary` — summary of the caller's closed trades, filtered by tax year, accounts, symbols, asset types, currencies and directions (requires a `PAID` pass for that tax year; admins need none and may omit the year for all years)
-- `POST /api/v1/reports/exports` — the same filters as a CSV export (trade ledger, dispositions, annual summary, position summary, repurchase review) or a PDF report (same access as the summary)
+- `POST /api/v1/reports/exports` — the same filters as raw CSVs (transactions, trade ledger) or computed reports: an Excel workbook and a PDF, both with a CRA view in CAD (same access as the summary)
 - `GET /api/v1/trades` — list trades for the caller
 - `GET /api/v1/trades/paged` — paginated trades with optional month filter
 - `POST /api/v1/trades` — create a trade (stocks or options, long or short)

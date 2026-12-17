@@ -173,24 +173,15 @@ class TaxYearPassFlowIntegrationTest {
         assertThat(cadOptionLoss.get("exit_price")).isEqualTo("1.1");
         assertThat(cadOptionLoss.get("gross_pnl")).isEqualTo("-430.00");
         assertThat(cadOptionLoss.get("recorded_realized_pnl")).isEqualTo("-432.50");
-        assertThat(exports.get(TaxReportExportType.DISPOSITIONS))
-                .extracting(
-                        record -> record.get("description"),
-                        record -> record.get("currency"),
-                        record -> record.get("proceeds"),
-                        record -> record.get("cost"),
-                        record -> record.get("outlays_and_expenses"),
-                        record -> record.get("gain_loss")
-                )
-                .containsExactly(
-                        tuple("10 AAPL", "USD", "1655.00", "1500.00", "1.00", "154.00"),
-                        tuple("2 SHOP " + taxYear + "-06-20 120 CALL", "CAD", "220.00", "650.00", "2.50", "-432.50")
+        assertThat(exports.get(TaxReportExportType.TRANSACTIONS))
+                .extracting(record -> record.get("transaction_id"))
+                .containsExactlyInAnyOrder(
+                        usdStockWinId + "-open", usdStockWinId + "-close",
+                        cadOptionLossId + "-open", cadOptionLossId + "-close"
                 );
-        assertThat(exports.get(TaxReportExportType.ANNUAL_SUMMARY))
-                .filteredOn(record -> record.get("section").equals("TOTAL"))
-                .extracting(record -> record.get("currency"), record -> record.get("net_realized_pnl"))
-                .containsExactly(tuple("CAD", "-432.50"), tuple("USD", "154.00"));
-        assertThat(exports.get(TaxReportExportType.REPURCHASE_REVIEW)).isEmpty();
+        postExport(buyer, taxYear, TaxReportExportType.WORKBOOK)
+                .andExpect(status().isOk())
+                .andExpect(content().contentType(TaxReportExportType.ExportFormat.XLSX.contentType()));
         postExport(buyer, taxYear, TaxReportExportType.PDF_REPORT)
                 .andExpect(status().isOk())
                 .andExpect(content().contentType("application/pdf"));

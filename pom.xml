@@ -17,6 +17,7 @@
         <stripe-java.version>34.1.0</stripe-java.version>
         <commons-csv.version>1.14.1</commons-csv.version>
         <openpdf.version>3.0.8</openpdf.version>
+        <fastexcel.version>0.20.4</fastexcel.version>
     </properties>
 
     <dependencyManagement>
@@ -119,6 +120,17 @@
             <groupId>com.github.librepdf</groupId>
             <artifactId>openpdf</artifactId>
             <version>${openpdf.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.dhatim</groupId>
+            <artifactId>fastexcel</artifactId>
+            <version>${fastexcel.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.dhatim</groupId>
+            <artifactId>fastexcel-reader</artifactId>
+            <version>${fastexcel.version}</version>
+            <scope>test</scope>
         </dependency>
 
         <dependency>
