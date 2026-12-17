@@ -14,6 +14,9 @@
         <aws.sdk.version>2.41.17</aws.sdk.version>
         <jackson.version>3.1.7</jackson.version>
         <tomcat.version>11.0.27</tomcat.version>
+        <commons-csv.version>1.14.1</commons-csv.version>
+        <openpdf.version>3.0.8</openpdf.version>
+        <fastexcel.version>0.20.4</fastexcel.version>
     </properties>
 
     <dependencyManagement>
@@ -101,6 +104,27 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-restclient</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-csv</artifactId>
+            <version>${commons-csv.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.github.librepdf</groupId>
+            <artifactId>openpdf</artifactId>
+            <version>${openpdf.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.dhatim</groupId>
+            <artifactId>fastexcel</artifactId>
+            <version>${fastexcel.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.dhatim</groupId>
+            <artifactId>fastexcel-reader</artifactId>
+            <version>${fastexcel.version}</version>
+            <scope>test</scope>
         </dependency>
 
         <dependency>

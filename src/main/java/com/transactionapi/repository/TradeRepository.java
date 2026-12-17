@@ -51,6 +51,22 @@ public interface TradeRepository extends JpaRepository<Trade, UUID>, JpaSpecific
 
     Optional<Trade> findByIdAndUserId(UUID id, String userId);
 
+    /** Repurchase review candidates: every account, no report filters, inclusive open-date window. */
+    List<Trade> findByUserIdAndSymbolInAndOpenedAtBetween(
+            String userId,
+            Collection<String> symbols,
+            LocalDate openedFrom,
+            LocalDate openedThrough
+    );
+
+    @Query("""
+            select extract(year from t.closedAt) as taxYear, t.symbol as symbol, count(t) as closedTradeCount
+            from Trade t
+            where t.userId = :userId
+            group by extract(year from t.closedAt), t.symbol
+            """)
+    List<TaxYearSymbolTradeCountProjection> countClosedTradesByTaxYearAndSymbol(@Param("userId") String userId);
+
     // Row locks taken in id order, so overlapping bulk moves queue up instead of each reading stale dates.
     // Native SQL because Hibernate renders a JPA write lock as Postgres' FOR NO KEY UPDATE, which H2 rejects.
     @Query(value = """
@@ -299,5 +315,11 @@ public interface TradeRepository extends JpaRepository<Trade, UUID>, JpaSpecific
         String getPeriod();
         BigDecimal getPnl();
         Integer getTrades();
+    }
+
+    interface TaxYearSymbolTradeCountProjection {
+        Integer getTaxYear();
+        String getSymbol();
+        Long getClosedTradeCount();
     }
 }
