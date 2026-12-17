@@ -38,6 +38,11 @@
 
 ### Admin Only
 - `GET /api/v1/admin/users` — list users
+- `GET /api/v1/reports/tax-years` — the caller's tax years and each year's symbols
+- `POST /api/v1/reports/summary` — summary of the caller's closed trades, filtered by optional tax year, accounts, symbols, asset types, currencies and directions
+- `POST /api/v1/reports/exports` — the same filters as a CSV export (trade ledger, dispositions, annual summary, repurchase review)
+
+Tax reports are admin-only while they are tested; a tax year pass will open them to paying users later. They always read the caller's own trades. See [docs/tax-reports.md](docs/tax-reports.md).
 
 Trade fields are intentionally minimal: symbol, asset type (stock/option), currency (USD/CAD), direction (long/short), quantity, entry/exit prices, fees, open/close dates, notes, and option-specific details (type/strike/expiry). Realized P/L is calculated server-side on create/update.
 
