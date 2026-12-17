@@ -45,6 +45,7 @@ import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -55,12 +56,15 @@ import org.springframework.web.server.ResponseStatusException;
  * realized P/L. Callers decide who may read reports; for now that is admins only.
  */
 @Service
-@Transactional(readOnly = true)
+// One snapshot for every query of a report, so a trade saved mid-report can't show up in the margin
+// figures but not the totals, or under a stale account. Read-only transactions never fail to serialize.
+@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 public class TaxReportService {
 
     public static final int EARLIEST_TAX_YEAR = 2000;
 
     private static final int REPURCHASE_WINDOW_DAYS = 30;
+    static final int MAX_REPURCHASE_REVIEW_ROWS = 100_000;
     private static final String TOTAL_KEY = "ALL";
     private static final String TOTAL_LABEL = "All trades";
     private static final String UNASSIGNED_ACCOUNT_KEY = "UNASSIGNED";
@@ -168,7 +172,7 @@ public class TaxReportService {
             ));
             case DISPOSITIONS -> utf8(taxReportCsvWriter.dispositions(data.trades(), data.accounts()));
             case ANNUAL_SUMMARY -> utf8(taxReportCsvWriter.annualSummary(summarize(data)));
-            case POSITION_SUMMARY -> utf8(taxReportCsvWriter.positionSummary(summarize(data).positions()));
+            case POSITION_SUMMARY -> utf8(taxReportCsvWriter.positionSummary(summarizePositions(data.trades())));
             case REPURCHASE_REVIEW -> utf8(taxReportCsvWriter.repurchaseReview(loadRepurchaseReview(data), data.accounts()));
             case PDF_REPORT -> taxReportPdfWriter.report(
                     summarize(data),
@@ -220,7 +224,7 @@ public class TaxReportService {
     }
 
     private TaxReportSummaryResponse summarize(TaxReportData data) {
-        int repurchaseFlagCount = countRepurchaseFlags(loadRepurchaseReview(data));
+        int repurchaseFlagCount = countRepurchaseFlags(data.trades(), loadRepurchaseCandidates(data), data.accounts());
         return buildSummary(
                 data.filters().taxYear(),
                 data.trades(),
@@ -230,7 +234,28 @@ public class TaxReportService {
         );
     }
 
+    /**
+     * Every (loss, match) pair, refused with 422 past {@link #MAX_REPURCHASE_REVIEW_ROWS} rows. A dense
+     * single-ticker history can pair every loss with hundreds of trades, and the export holds all rows.
+     */
     private List<RepurchaseMatch> loadRepurchaseReview(TaxReportData data) {
+        List<Trade> candidateTrades = loadRepurchaseCandidates(data);
+        requireRepurchaseReviewWithinLimit(countRepurchasePairs(data.trades(), candidateTrades, data.accounts()));
+        return reviewRepurchases(data.trades(), candidateTrades, data.accounts());
+    }
+
+    static void requireRepurchaseReviewWithinLimit(long pairCount) {
+        if (pairCount > MAX_REPURCHASE_REVIEW_ROWS) {
+            throw new ResponseStatusException(
+                    HttpStatus.UNPROCESSABLE_ENTITY,
+                    "The repurchase review would list " + pairCount + " pairs, over the limit of "
+                            + MAX_REPURCHASE_REVIEW_ROWS + ". Narrow it by tax year, account or symbol."
+            );
+        }
+    }
+
+    /** Same-symbol trades that could match a filtered taxable loss, from every account, ignoring filters. */
+    private List<Trade> loadRepurchaseCandidates(TaxReportData data) {
         List<Trade> lossTrades = repurchaseLossTrades(data.trades(), data.accounts());
         if (lossTrades.isEmpty()) {
             return List.of();
@@ -239,13 +264,12 @@ public class TaxReportService {
                 .map(Trade::getSymbol)
                 .collect(Collectors.toCollection(TreeSet::new));
         // Trades are in close-date order, so the first and last loss bound every loss's window.
-        List<Trade> candidateTrades = tradeRepository.findByUserIdAndSymbolInAndOpenedAtBetween(
+        return tradeRepository.findByUserIdAndSymbolInAndOpenedAtBetween(
                 data.authUserId(),
                 lossSymbols,
                 lossTrades.getFirst().getClosedAt().minusDays(REPURCHASE_WINDOW_DAYS),
                 lossTrades.getLast().getClosedAt().plusDays(REPURCHASE_WINDOW_DAYS)
         );
-        return reviewRepurchases(data.trades(), candidateTrades, data.accounts());
     }
 
     /** The caller's trades that pass every filter, with no date condition. */
@@ -370,35 +394,88 @@ public class TaxReportService {
             List<Trade> candidateTrades,
             ReportAccounts accounts
     ) {
-        Map<String, List<Trade>> candidatesBySymbol = candidateTrades.stream()
-                .collect(Collectors.groupingBy(Trade::getSymbol));
+        RepurchaseCandidates candidates = RepurchaseCandidates.of(candidateTrades);
         List<RepurchaseMatch> matches = new ArrayList<>();
         for (Trade lossTrade : repurchaseLossTrades(filteredTrades, accounts)) {
-            for (Trade candidate : candidatesBySymbol.getOrDefault(lossTrade.getSymbol(), List.of())) {
-                if (candidate.getId().equals(lossTrade.getId())) {
-                    continue;
-                }
-                long daysFromLoss = ChronoUnit.DAYS.between(lossTrade.getClosedAt(), candidate.getOpenedAt());
-                if (Math.abs(daysFromLoss) > REPURCHASE_WINDOW_DAYS) {
-                    continue;
-                }
-                boolean possibleSamePosition = candidate.getOpenedAt().equals(lossTrade.getOpenedAt())
-                        && Objects.equals(candidate.getAccountId(), lossTrade.getAccountId())
-                        && candidate.getDirection() == lossTrade.getDirection();
-                matches.add(new RepurchaseMatch(lossTrade, candidate, daysFromLoss, possibleSamePosition));
+            for (Trade candidate : candidates.matchesFor(lossTrade)) {
+                matches.add(new RepurchaseMatch(
+                        lossTrade,
+                        candidate,
+                        ChronoUnit.DAYS.between(lossTrade.getClosedAt(), candidate.getOpenedAt()),
+                        isPossibleSamePosition(lossTrade, candidate)
+                ));
             }
         }
         matches.sort(REPURCHASE_REVIEW_ORDER);
         return matches;
     }
 
-    /** Distinct losses with at least one match that is not just another part of the same position. */
-    static int countRepurchaseFlags(List<RepurchaseMatch> matches) {
-        return (int) matches.stream()
-                .filter(match -> !match.possibleSamePosition())
-                .map(match -> match.lossTrade().getId())
-                .distinct()
+    /** The number of rows {@link #reviewRepurchases} would return, without building them. */
+    static long countRepurchasePairs(List<Trade> filteredTrades, List<Trade> candidateTrades, ReportAccounts accounts) {
+        RepurchaseCandidates candidates = RepurchaseCandidates.of(candidateTrades);
+        return repurchaseLossTrades(filteredTrades, accounts).stream()
+                .mapToLong(lossTrade -> candidates.matchesFor(lossTrade).size())
+                .sum();
+    }
+
+    /**
+     * Distinct losses with at least one match that is not just another part of the same position. Stops
+     * at the first such match per loss, so the summary never builds the full review.
+     */
+    static int countRepurchaseFlags(List<Trade> filteredTrades, List<Trade> candidateTrades, ReportAccounts accounts) {
+        RepurchaseCandidates candidates = RepurchaseCandidates.of(candidateTrades);
+        return (int) repurchaseLossTrades(filteredTrades, accounts).stream()
+                .filter(lossTrade -> candidates.matchesFor(lossTrade).stream()
+                        .anyMatch(candidate -> !isPossibleSamePosition(lossTrade, candidate)))
                 .count();
+    }
+
+    /** Same open date, account (including both unassigned) and direction: usually one position closed in parts. */
+    private static boolean isPossibleSamePosition(Trade lossTrade, Trade candidate) {
+        return candidate.getOpenedAt().equals(lossTrade.getOpenedAt())
+                && Objects.equals(candidate.getAccountId(), lossTrade.getAccountId())
+                && candidate.getDirection() == lossTrade.getDirection();
+    }
+
+    /** Candidate trades per symbol, sorted by open date, so each loss's window is found by binary search. */
+    private record RepurchaseCandidates(Map<String, List<Trade>> bySymbolByOpenDate) {
+
+        static RepurchaseCandidates of(List<Trade> candidateTrades) {
+            Map<String, List<Trade>> bySymbol = new HashMap<>();
+            for (Trade trade : candidateTrades) {
+                bySymbol.computeIfAbsent(trade.getSymbol(), ignored -> new ArrayList<>()).add(trade);
+            }
+            bySymbol.values().forEach(trades -> trades.sort(Comparator.comparing(Trade::getOpenedAt)));
+            return new RepurchaseCandidates(bySymbol);
+        }
+
+        /** Same-symbol trades opened within 30 days of the loss closing, inclusive, other than the loss itself. */
+        List<Trade> matchesFor(Trade lossTrade) {
+            List<Trade> sameSymbol = bySymbolByOpenDate.getOrDefault(lossTrade.getSymbol(), List.of());
+            LocalDate windowStart = lossTrade.getClosedAt().minusDays(REPURCHASE_WINDOW_DAYS);
+            LocalDate windowEnd = lossTrade.getClosedAt().plusDays(REPURCHASE_WINDOW_DAYS);
+            List<Trade> window = sameSymbol.subList(
+                    firstOpenedOnOrAfter(sameSymbol, windowStart),
+                    firstOpenedOnOrAfter(sameSymbol, windowEnd.plusDays(1))
+            );
+            return window.stream()
+                    .filter(candidate -> !candidate.getId().equals(lossTrade.getId()))
+                    .toList();
+        }
+
+        private static int firstOpenedOnOrAfter(List<Trade> sortedByOpenDate, LocalDate date) {
+            int low = 0;
+            int high = sortedByOpenDate.size();
+            while (low < high) {
+                int middle = (low + high) >>> 1;
+                if (sortedByOpenDate.get(middle).getOpenedAt().isBefore(date)) {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            return low;
+        }
     }
 
     /**

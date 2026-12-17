@@ -103,12 +103,15 @@ class TaxReportCsvWriterTest {
     }
 
     @Test
-    void tradeLedgerGrossPnlIsRoundedToCents() {
+    void tradeLedgerGrossPnlIsExactWithAtLeastTwoDecimals() {
         Trade fractional = trade("XYZ").quantity("3").prices("10.0001", "10.0004").build();
+        Trade whole = trade("XYZ").quantity("5").prices("10.00", "20.00").build();
 
-        CSVRecord record = parse(writer.tradeLedger(List.of(fractional), reportAccounts, false)).getFirst();
+        List<CSVRecord> records = parse(writer.tradeLedger(List.of(fractional, whole), reportAccounts, false));
 
-        assertThat(record.get("gross_pnl")).isEqualTo("0.00");
+        assertThat(records.get(0).get("gross_pnl")).isEqualTo("0.0009");
+        assertThat(records.get(0).get("recorded_realized_pnl")).isEqualTo("0.00");
+        assertThat(records.get(1).get("gross_pnl")).isEqualTo("50.00");
     }
 
     @Test
@@ -445,6 +448,23 @@ class TaxReportCsvWriterTest {
         assertThat(marginRecord.get("key")).isEqualTo("ALL");
         assertThat(marginRecord.get("label")).isEqualTo("Margin interest accrued, all years");
         assertThat(marginRecord.get("margin_interest")).isEqualTo("20.00");
+    }
+
+    @Test
+    void ledgerGrossPnlIsExactSoItReconcilesWithRecordedPnlToTheCent() {
+        // 0.5 shares up 0.01 earn 0.005 gross; after a 0.01 fee TradeService records -0.005, half-up to -0.01.
+        Trade halfCent = trade("XYZ").quantity("0.5").prices("10.00", "10.01").fees("0.01").build();
+
+        CSVRecord row = parse(writer.tradeLedger(List.of(halfCent), reportAccounts, false)).getFirst();
+
+        assertThat(row.get("gross_pnl")).isEqualTo("0.005");
+        assertThat(row.get("fees")).isEqualTo("0.01");
+        assertThat(row.get("recorded_realized_pnl")).isEqualTo("-0.01");
+        assertThat(new BigDecimal(row.get("gross_pnl"))
+                .subtract(new BigDecimal(row.get("fees")))
+                .subtract(new BigDecimal(row.get("margin_interest")))
+                .setScale(2, java.math.RoundingMode.HALF_UP))
+                .isEqualByComparingTo(row.get("recorded_realized_pnl"));
     }
 
     @Test

@@ -53,7 +53,10 @@ public class TaxReportCsvWriter {
             "match_account_tax_free", "days_from_loss", "possible_same_position"
     );
 
-    /** Every filtered closed trade as recorded. Notes stay blank unless {@code includeNotes}. */
+    /**
+     * Every filtered closed trade as recorded. Notes stay blank unless {@code includeNotes}. Gross P/L is
+     * exact, so it reconciles with recorded realized P/L.
+     */
     String tradeLedger(List<Trade> trades, ReportAccounts accounts, boolean includeNotes) {
         List<List<String>> records = trades.stream()
                 .map(trade -> List.of(
@@ -76,7 +79,7 @@ public class TaxReportCsvWriter {
                         money(TradeCalculations.marginInterest(trade)),
                         date(trade.getOpenedAt()),
                         date(trade.getClosedAt()),
-                        money(TradeCalculations.grossPnl(trade)),
+                        exactMoney(TradeCalculations.grossPnl(trade)),
                         money(trade.getRealizedPnl()),
                         includeNotes ? text(trade.getNotes()) : "",
                         instant(trade.getCreatedAt()),
@@ -279,6 +282,16 @@ public class TaxReportCsvWriter {
 
     private static String money(BigDecimal value) {
         return value.setScale(2, RoundingMode.HALF_UP).toPlainString();
+    }
+
+    /**
+     * Exact, with at least 2 decimals: {@code 0.005} stays, {@code 50} becomes {@code 50.00}. Gross P/L is not
+     * rounded on its own, so recorded realized P/L is always {@code gross - fees - margin interest} rounded
+     * half-up to cents, as TradeService computes it.
+     */
+    private static String exactMoney(BigDecimal value) {
+        BigDecimal stripped = value.stripTrailingZeros();
+        return (stripped.scale() < 2 ? stripped.setScale(2) : stripped).toPlainString();
     }
 
     /** Non-money decimals keep their value but drop storage padding, e.g. quantity 100.0000000000 -> 100. */

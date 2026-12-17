@@ -58,6 +58,8 @@ every year.
 - `symbols`: trimmed and upper-cased, max 100, each at most 12 characters.
 - `assetTypes`, `currencies`, `directions`: max 10 each.
 - Rows sort by `closed_at`, then trade id, so output is deterministic.
+- Every query of one report runs in a single read-only `REPEATABLE READ` transaction, so a trade saved
+  while a report runs is either in all of its figures or none.
 - Checks run in this order: request-body validation (`400`), admin (`403`), the tax year (`400`),
   then account ownership (`403`).
 
@@ -207,6 +209,9 @@ yearly margin stat:
 
 - `reportType` is required: `TRADE_LEDGER`, `DISPOSITIONS`, `ANNUAL_SUMMARY`, `POSITION_SUMMARY`,
   `REPURCHASE_REVIEW` (CSV), or `PDF_REPORT`.
+- `REPURCHASE_REVIEW` answers `422` when it would list more than 100,000 (loss, match) pairs, which a
+  dense single-ticker history can reach; narrow it by year, account or symbol. The summary's
+  `repurchaseFlagCount` is counted without building the pairs, so it has no limit.
 - `filters` is optional (shape above); none exports every year.
 - `includeNotes` only affects `TRADE_LEDGER`. It is a `Boolean`, so omitted or `null` means `false`.
   It is not a primitive because Jackson 3 fails on `null` primitives (`FAIL_ON_NULL_FOR_PRIMITIVES`
@@ -243,7 +248,7 @@ suffix over 60 characters becomes `filtered`. Examples:
   with `=`, `+`, `-`, `@`, tab, CR, or LF get a leading `'`. Only the first character is checked.
   Numeric cells are written as plain decimals and are never prefixed.
 - Decimals use `BigDecimal.toPlainString()`, so there is no exponent notation and no locale
-  grouping. Money always has 2 decimals (`HALF_UP`). Quantities, prices, strikes, and margin rates
+  grouping. Money has 2 decimals (`HALF_UP`), except the ledger's exact `gross_pnl`. Quantities, prices, strikes, and margin rates
   drop trailing zeros, e.g. `100`, `1.1`, `150`. Dates use ISO `yyyy-MM-dd` and instants ISO-8601
   UTC. Booleans are `true`/`false`, blank when unknown.
 - UTF-8 without a byte order mark.
@@ -257,10 +262,12 @@ expiry_date,currency,direction,quantity,entry_price,exit_price,fees,margin_rate,
 opened_at,closed_at,gross_pnl,recorded_realized_pnl,notes,created_at,updated_at
 ```
 
-- `gross_pnl` = `(exit - entry) * quantity * multiplier`, negated for `SHORT`, 2 decimals.
-  `multiplier` is 100 for options and 1 for stocks.
+- `gross_pnl` = `(exit - entry) * quantity * multiplier`, negated for `SHORT`. It is exact, with at
+  least 2 decimals (`0.005` stays `0.005`), because fractional quantities and 4-decimal prices can
+  land between cents. `multiplier` is 100 for options and 1 for stocks.
 - `margin_interest` is the whole-holding estimate (`TradeCalculations.marginInterest`), and
-  `recorded_realized_pnl = gross_pnl - fees - margin_interest` as stored on the trade.
+  `recorded_realized_pnl = gross_pnl - fees - margin_interest` rounded half-up to cents, as stored on
+  the trade. Rounding gross on its own could break that by a cent.
 - `notes` is blank unless `includeNotes=true`. The column always exists.
 - Unassigned trades have a blank `account_id`, `account_name` `Unassigned`, and `account_tax_free`
   `false`.
