@@ -10,7 +10,6 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
-import java.time.Year;
 import java.util.Collections;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -50,7 +49,7 @@ public class UsdCadRates {
                         rate.getEffectiveDate(),
                         BigDecimal.ONE.divide(rate.getRate(), 4, RoundingMode.HALF_UP)
                 ));
-        return new RateTable(rates);
+        return new RateTable(rates, LocalDate.now());
     }
 
     private static NavigableMap<LocalDate, BigDecimal> readHistory() {
@@ -72,16 +71,27 @@ public class UsdCadRates {
         return rates;
     }
 
-    /** Daily CAD-per-USD rates. Weekends and holidays use the latest earlier business day. */
+    /**
+     * Daily CAD-per-USD rates. Weekends and holidays use the latest earlier business day. A date after
+     * {@code today} hasn't happened yet (a trade logged with a future close date), so it uses the latest
+     * published rate: a provisional estimate, which the reports flag.
+     */
     public static final class RateTable {
 
         /** Long enough for holiday stretches; a longer gap means the daily feed stopped. */
         static final int MAX_DAYS_BACK = 7;
 
         private final NavigableMap<LocalDate, BigDecimal> cadPerUsdByDate;
+        private final LocalDate today;
 
-        public RateTable(NavigableMap<LocalDate, BigDecimal> cadPerUsdByDate) {
+        public RateTable(NavigableMap<LocalDate, BigDecimal> cadPerUsdByDate, LocalDate today) {
             this.cadPerUsdByDate = cadPerUsdByDate;
+            this.today = today;
+        }
+
+        /** Rates for dates after this day are provisional. */
+        public LocalDate today() {
+            return today;
         }
 
         /** CAD per unit of {@code currency} on {@code date}: 1 for CAD. */
@@ -90,11 +100,13 @@ public class UsdCadRates {
         }
 
         public BigDecimal cadPerUsdOn(LocalDate date) {
-            Map.Entry<LocalDate, BigDecimal> entry = cadPerUsdByDate.floorEntry(date);
-            if (entry == null || entry.getKey().isBefore(date.minusDays(MAX_DAYS_BACK))) {
+            // Today's lookup keeps the 7-day check, so a stopped feed still fails instead of going provisional.
+            LocalDate rateDate = date.isAfter(today) ? today : date;
+            Map.Entry<LocalDate, BigDecimal> entry = cadPerUsdByDate.floorEntry(rateDate);
+            if (entry == null || entry.getKey().isBefore(rateDate.minusDays(MAX_DAYS_BACK))) {
                 throw new ResponseStatusException(
                         HttpStatus.UNPROCESSABLE_ENTITY,
-                        "No Bank of Canada USD/CAD rate within " + MAX_DAYS_BACK + " days before " + date
+                        "No Bank of Canada USD/CAD rate within " + MAX_DAYS_BACK + " days before " + rateDate
                 );
             }
             return entry.getValue();
@@ -103,13 +115,17 @@ public class UsdCadRates {
         /**
          * The mean of the year's daily rates, 4 decimals, for amounts spread over the year such as interest. A
          * finished year must have rates from its first week through its last, so a feed that stopped early
-         * can't pass off a part-year average; the current year averages the days so far.
+         * can't pass off a part-year average; the current year averages the days so far, and a year that hasn't
+         * started takes the latest published rate, provisionally.
          */
         public BigDecimal annualAverageCadPerUsd(int year) {
+            if (year > today.getYear()) {
+                return cadPerUsdOn(today);
+            }
             LocalDate yearStart = LocalDate.of(year, 1, 1);
             LocalDate yearEnd = LocalDate.of(year, 12, 31);
             NavigableMap<LocalDate, BigDecimal> yearRates = cadPerUsdByDate.subMap(yearStart, true, yearEnd, true);
-            boolean finishedYear = year < Year.now().getValue();
+            boolean finishedYear = year < today.getYear();
             boolean incomplete = yearRates.isEmpty()
                     || yearRates.firstKey().isAfter(yearStart.plusDays(MAX_DAYS_BACK))
                     || (finishedYear && yearRates.lastKey().isBefore(yearEnd.minusDays(MAX_DAYS_BACK)));

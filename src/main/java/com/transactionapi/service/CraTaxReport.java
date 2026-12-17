@@ -22,8 +22,19 @@ record CraTaxReport(
         List<OptionPremium> optionPremiums,
         List<MarginInterestYear> marginInterest,
         List<LotTrade> lotView,
-        NavigableMap<LocalDate, BigDecimal> ratesUsed
+        NavigableMap<LocalDate, BigDecimal> ratesUsed,
+        LocalDate ratesAsOf
 ) {
+
+    /**
+     * Whether any USD amount is dated after {@code ratesAsOf}, the day the report ran, and so converted at the
+     * latest published rate instead of its own day's.
+     */
+    boolean usesProvisionalRates() {
+        return (!ratesUsed.isEmpty() && ratesUsed.lastKey().isAfter(ratesAsOf))
+                || marginInterest.stream()
+                        .anyMatch(year -> year.currency() != Currency.CAD && year.year() > ratesAsOf.getYear());
+    }
 
     enum DispositionKind {
         SHARES,

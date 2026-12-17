@@ -15,13 +15,18 @@ import com.transactionapi.constants.AssetType;
 import com.transactionapi.constants.Currency;
 import com.transactionapi.constants.OptionType;
 import com.transactionapi.constants.TaxReportExportType;
+import com.transactionapi.constants.TaxYearPassStatus;
 import com.transactionapi.constants.TradeDirection;
 import com.transactionapi.dto.TradeRequest;
 import com.transactionapi.dto.TradeResponse;
 import com.transactionapi.model.Account;
+import com.transactionapi.model.TaxYearPass;
+import com.transactionapi.model.User;
 import com.transactionapi.repository.AccountRepository;
+import com.transactionapi.repository.TaxYearPassRepository;
 import com.transactionapi.repository.TradeRepository;
 import com.transactionapi.service.TradeService;
+import com.transactionapi.service.UserService;
 import com.transactionapi.service.UsdCadRates;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -62,6 +67,8 @@ class TaxReportsControllerTest {
     private static final String NOT_ADMIN = "tax-reports-not-admin@example.com";
     private static final int TAX_YEAR = 2025;
     private static final String YEAR_FILTER = "{\"taxYear\":" + TAX_YEAR + "}";
+    private static final String PASS_REQUIRED = "Tax year pass required for " + TAX_YEAR;
+    private static final String ALL_YEARS_NEEDS_A_YEAR = "Choose a tax year: a tax year pass unlocks one year at a time";
     private static final String TRADE_LEDGER_EXPORT = "{\"reportType\":\"TRADE_LEDGER\",\"filters\":" + YEAR_FILTER + "}";
 
     @Autowired
@@ -77,6 +84,12 @@ class TaxReportsControllerTest {
     private AccountRepository accountRepository;
 
     @Autowired
+    private TaxYearPassRepository taxYearPassRepository;
+
+    @Autowired
+    private UserService userService;
+
+    @Autowired
     private UsdCadRates usdCadRates;
 
     @BeforeEach
@@ -84,22 +97,93 @@ class TaxReportsControllerTest {
         for (String authId : List.of(ADMIN, OTHER_ADMIN, NOT_ADMIN)) {
             tradeRepository.deleteAll(tradeRepository.findAllForUser(authId));
             accountRepository.deleteAll(accountRepository.findByUserIdOrderByCreatedAtDesc(authId));
+            User user = userService.getOrCreateUser(authId, authId);
+            taxYearPassRepository.deleteAll(taxYearPassRepository.findByUserIdOrderByTaxYearDescCreatedAtDesc(user.getId()));
         }
     }
 
     @Test
-    void reportsAreAdminOnly() throws Exception {
+    void usersWithoutAPassReadTheOverviewButNotReports() throws Exception {
         recordWin(NOT_ADMIN, "AAPL", null, LocalDate.of(TAX_YEAR, 4, 1));
 
         mockMvc.perform(get(ApiPaths.REPORTS_TAX_YEARS).header("X-User-Id", NOT_ADMIN))
-                .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.message").value("Admin access required"));
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.allYearsUnlocked").value(false))
+                .andExpect(jsonPath("$.years[1].taxYear").value(TAX_YEAR))
+                .andExpect(jsonPath("$.years[1].symbols[0]").value("AAPL"))
+                .andExpect(jsonPath("$.years[1].passStatus").value(nullValue()))
+                .andExpect(jsonPath("$.years[1].unlocked").value(false));
         postSummary(NOT_ADMIN, YEAR_FILTER)
                 .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.message").value("Admin access required"));
+                .andExpect(jsonPath("$.message").value(PASS_REQUIRED));
         postExport(NOT_ADMIN, TRADE_LEDGER_EXPORT)
                 .andExpect(status().isForbidden())
-                .andExpect(jsonPath("$.message").value("Admin access required"));
+                .andExpect(jsonPath("$.message").value(PASS_REQUIRED));
+    }
+
+    @Test
+    void aPaidPassUnlocksOnlyItsOwnYear() throws Exception {
+        recordWin(NOT_ADMIN, "AAPL", null, LocalDate.of(TAX_YEAR, 4, 1));
+        recordWin(NOT_ADMIN, "AAPL", null, LocalDate.of(TAX_YEAR - 1, 4, 1));
+        grantPass(NOT_ADMIN, TAX_YEAR, TaxYearPassStatus.PAID);
+
+        mockMvc.perform(get(ApiPaths.REPORTS_TAX_YEARS).header("X-User-Id", NOT_ADMIN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.years[1].passStatus").value("PAID"))
+                .andExpect(jsonPath("$.years[1].unlocked").value(true))
+                .andExpect(jsonPath("$.years[2].unlocked").value(false));
+        postSummary(NOT_ADMIN, YEAR_FILTER)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tradeCount").value(1));
+        postExport(NOT_ADMIN, "{\"reportType\":\"PDF_REPORT\",\"filters\":" + YEAR_FILTER + "}")
+                .andExpect(status().isOk())
+                .andExpect(content().contentType("application/pdf"));
+        postSummary(NOT_ADMIN, "{\"taxYear\":" + (TAX_YEAR - 1) + "}")
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.message").value("Tax year pass required for " + (TAX_YEAR - 1)));
+        for (String allYears : new String[] {null, "{}"}) {
+            postSummary(NOT_ADMIN, allYears)
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.message").value(ALL_YEARS_NEEDS_A_YEAR));
+        }
+        postExport(NOT_ADMIN, "{\"reportType\":\"TRADE_LEDGER\"}")
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.message").value(ALL_YEARS_NEEDS_A_YEAR));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TaxYearPassStatus.class, names = {"PENDING", "PROCESSING", "FAILED", "REFUNDED"})
+    void passesThatAreNotPaidDoNotUnlockReports(TaxYearPassStatus status) throws Exception {
+        grantPass(NOT_ADMIN, TAX_YEAR, status);
+
+        postSummary(NOT_ADMIN, YEAR_FILTER)
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.message").value(PASS_REQUIRED));
+        postExport(NOT_ADMIN, TRADE_LEDGER_EXPORT)
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.message").value(PASS_REQUIRED));
+    }
+
+    @Test
+    void adminsReadEveryYearWithoutAPass() throws Exception {
+        recordWin(ADMIN, "AAPL", null, LocalDate.of(TAX_YEAR, 4, 1));
+
+        mockMvc.perform(get(ApiPaths.REPORTS_TAX_YEARS).header("X-User-Id", ADMIN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.allYearsUnlocked").value(true))
+                .andExpect(jsonPath("$.years[0].unlocked").value(true))
+                .andExpect(jsonPath("$.years[1].unlocked").value(true))
+                .andExpect(jsonPath("$.years[1].passStatus").value(nullValue()));
+        postSummary(ADMIN, YEAR_FILTER).andExpect(status().isOk());
+    }
+
+    @Test
+    void thePassIsCheckedBeforeAccountOwnership() throws Exception {
+        UUID foreignAccount = createAccount(OTHER_ADMIN, "Stranger", false);
+
+        postSummary(NOT_ADMIN, "{\"taxYear\":" + TAX_YEAR + ",\"accountIds\":[\"" + foreignAccount + "\"]}")
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.message").value(PASS_REQUIRED));
     }
 
     @Test
@@ -210,13 +294,54 @@ class TaxReportsControllerTest {
         String expectedMessage = "Tax year must be between 2000 and " + currentTaxYear;
 
         for (int taxYear : List.of(1999, currentTaxYear + 1)) {
-            postSummary(ADMIN, "{\"taxYear\":" + taxYear + "}")
+            // Before the pass check, so a user without a pass also learns the year is invalid.
+            postSummary(NOT_ADMIN, "{\"taxYear\":" + taxYear + "}")
                     .andExpect(status().isBadRequest())
                     .andExpect(jsonPath("$.message").value(expectedMessage));
-            postExport(ADMIN, "{\"reportType\":\"TRADE_LEDGER\",\"filters\":{\"taxYear\":" + taxYear + "}}")
+            postExport(NOT_ADMIN, "{\"reportType\":\"TRADE_LEDGER\",\"filters\":{\"taxYear\":" + taxYear + "}}")
                     .andExpect(status().isBadRequest())
                     .andExpect(jsonPath("$.message").value(expectedMessage));
         }
+        postSummary(ADMIN, "{\"taxYear\":1999}")
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Tax year must be 2000 or later"));
+        postExport(ADMIN, "{\"reportType\":\"TRADE_LEDGER\",\"filters\":{\"taxYear\":1999}}")
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Tax year must be 2000 or later"));
+    }
+
+    @Test
+    void adminsReadAYearThatHasNotStartedFromTradesClosingThen() throws Exception {
+        int currentTaxYear = Year.now().getValue();
+        int nextTaxYear = currentTaxYear + 1;
+        String nextYearFilter = "{\"taxYear\":" + nextTaxYear + "}";
+        recordStock(ADMIN, "SHOP", Currency.CAD, TradeDirection.LONG, "50.00", "55.00", null,
+                LocalDate.of(currentTaxYear, 1, 2), LocalDate.of(nextTaxYear, 1, 15));
+        recordStock(NOT_ADMIN, "SHOP", Currency.CAD, TradeDirection.LONG, "50.00", "55.00", null,
+                LocalDate.of(currentTaxYear, 1, 2), LocalDate.of(nextTaxYear, 1, 15));
+
+        mockMvc.perform(get(ApiPaths.REPORTS_TAX_YEARS).header("X-User-Id", ADMIN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.years[0].taxYear").value(nextTaxYear))
+                .andExpect(jsonPath("$.years[0].unlocked").value(true))
+                .andExpect(jsonPath("$.years[0].purchasable").value(false));
+        postSummary(ADMIN, nextYearFilter)
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tradeCount").value(1));
+        // Only the closing row is dated in the next year.
+        assertThat(parseCsv(exportCsv(ADMIN, "{\"reportType\":\"TRANSACTIONS\",\"filters\":" + nextYearFilter + "}")))
+                .hasSize(1);
+        assertThat(workbookSheet(ADMIN, nextYearFilter, "CRA gains", "Date")).hasSize(1);
+
+        // Anyone else stays at the current year: a pass can't be bought for a year that hasn't started.
+        mockMvc.perform(get(ApiPaths.REPORTS_TAX_YEARS).header("X-User-Id", NOT_ADMIN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.years[0].taxYear").value(nextTaxYear))
+                .andExpect(jsonPath("$.years[0].unlocked").value(false))
+                .andExpect(jsonPath("$.years[0].purchasable").value(false));
+        postSummary(NOT_ADMIN, nextYearFilter)
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Tax year must be between 2000 and " + currentTaxYear));
     }
 
     @Test
@@ -624,6 +749,15 @@ class TaxReportsControllerTest {
                 new BigDecimal(entryPrice), new BigDecimal(exitPrice), BigDecimal.ZERO, BigDecimal.ZERO, accountId,
                 null, null, null, openedOn, closedOn, null
         ), authId);
+    }
+
+    private void grantPass(String authId, int taxYear, TaxYearPassStatus status) {
+        User user = userService.getOrCreateUser(authId, authId);
+        TaxYearPass pass = new TaxYearPass();
+        pass.setUserId(user.getId());
+        pass.setTaxYear(taxYear);
+        pass.setStatus(status);
+        taxYearPassRepository.save(pass);
     }
 
     private UUID createAccount(String authId, String name, boolean taxFree) {

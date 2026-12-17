@@ -1,9 +1,11 @@
 package com.transactionapi.service;
 
+import com.transactionapi.config.BillingSettings;
 import com.transactionapi.constants.AssetType;
 import com.transactionapi.constants.Currency;
 import com.transactionapi.constants.TaxReportExportType;
 import com.transactionapi.constants.TaxReportInstrument;
+import com.transactionapi.constants.TaxYearPassStatus;
 import com.transactionapi.constants.TradeDirection;
 import com.transactionapi.dto.PositionSummaryRow;
 import com.transactionapi.dto.SummaryRow;
@@ -51,9 +53,10 @@ import org.springframework.web.server.ResponseStatusException;
 
 /**
  * Tax reports and exports over the caller's closed trades, filtered by optional tax year, accounts,
- * symbols and more. Every report goes through loadReportData, which checks the tax year and account
- * ownership before any trade is read. Amounts stay in each trade's recorded currency and use its recorded
- * realized P/L. Callers decide who may read reports; for now that is admins only.
+ * symbols and more. Every report goes through loadReportData, which checks the tax year, access and
+ * account ownership before any trade is read. Admins read every year; anyone else needs a PAID tax year
+ * pass for the year, and all-years reports stay admin-only. Amounts stay in each trade's recorded
+ * currency and use its recorded realized P/L.
  */
 @Service
 // One snapshot for every query of a report, so a trade saved mid-report can't show up in the margin
@@ -108,6 +111,8 @@ public class TaxReportService {
     private final AccountRepository accountRepository;
     private final TaxReportCsvWriter taxReportCsvWriter;
     private final TaxReportPdfWriter taxReportPdfWriter;
+    private final TaxYearPassService taxYearPassService;
+    private final BillingSettings billingSettings;
     private final TaxReportXlsxWriter taxReportXlsxWriter;
     private final UsdCadRates usdCadRates;
 
@@ -116,6 +121,8 @@ public class TaxReportService {
             AccountRepository accountRepository,
             TaxReportCsvWriter taxReportCsvWriter,
             TaxReportPdfWriter taxReportPdfWriter,
+            TaxYearPassService taxYearPassService,
+            BillingSettings billingSettings,
             TaxReportXlsxWriter taxReportXlsxWriter,
             UsdCadRates usdCadRates
     ) {
@@ -123,6 +130,8 @@ public class TaxReportService {
         this.accountRepository = accountRepository;
         this.taxReportCsvWriter = taxReportCsvWriter;
         this.taxReportPdfWriter = taxReportPdfWriter;
+        this.taxYearPassService = taxYearPassService;
+        this.billingSettings = billingSettings;
         this.taxReportXlsxWriter = taxReportXlsxWriter;
         this.usdCadRates = usdCadRates;
     }
@@ -135,8 +144,13 @@ public class TaxReportService {
         return Year.now().getValue();
     }
 
-    /** Every year with a closed trade plus the current year, newest first, with each year's symbols. */
-    public TaxYearOverviewResponse overview(String authUserId) {
+    /**
+     * Free: every year with a closed trade plus the current year, newest first, with each year's symbols
+     * and pass status. A year is unlocked for admins or with a PAID pass. Purchasable ignores admin access,
+     * so admins can test checkout.
+     */
+    public TaxYearOverviewResponse overview(TaxReportReader reader) {
+        String authUserId = reader.user().getAuthId();
         Map<Integer, Long> closedTradeCountByYear = new HashMap<>();
         Map<Integer, Set<String>> symbolsByYear = new HashMap<>();
         for (TradeRepository.TaxYearSymbolTradeCountProjection row
@@ -144,6 +158,8 @@ public class TaxReportService {
             closedTradeCountByYear.merge(row.getTaxYear(), row.getClosedTradeCount(), Long::sum);
             symbolsByYear.computeIfAbsent(row.getTaxYear(), ignored -> new TreeSet<>()).add(row.getSymbol());
         }
+        Map<Integer, TaxYearPassStatus> passStatusByYear = taxYearPassService.effectiveStatusByYear(reader.user());
+        boolean checkoutEnabled = billingSettings.isCheckoutEnabled();
 
         Set<Integer> taxYears = new TreeSet<>(Comparator.reverseOrder());
         taxYears.addAll(closedTradeCountByYear.keySet());
@@ -151,25 +167,40 @@ public class TaxReportService {
         taxYears.add(currentTaxYear);
 
         List<TaxYearOverviewResponse.TaxYear> years = taxYears.stream()
-                .map(taxYear -> new TaxYearOverviewResponse.TaxYear(
-                        taxYear,
-                        closedTradeCountByYear.getOrDefault(taxYear, 0L),
-                        List.copyOf(symbolsByYear.getOrDefault(taxYear, Set.of()))
-                ))
+                .map(taxYear -> {
+                    TaxYearPassStatus passStatus = passStatusByYear.get(taxYear);
+                    boolean paid = passStatus == TaxYearPassStatus.PAID;
+                    boolean purchasable = checkoutEnabled
+                            && !paid
+                            && passStatus != TaxYearPassStatus.PROCESSING
+                            && taxYear >= EARLIEST_TAX_YEAR
+                            && taxYear <= currentTaxYear;
+                    return new TaxYearOverviewResponse.TaxYear(
+                            taxYear,
+                            closedTradeCountByYear.getOrDefault(taxYear, 0L),
+                            List.copyOf(symbolsByYear.getOrDefault(taxYear, Set.of())),
+                            passStatus,
+                            reader.admin() || paid,
+                            purchasable
+                    );
+                })
                 .toList();
-        return new TaxYearOverviewResponse(currentTaxYear, years);
+        TaxYearOverviewResponse.DisplayPrice price = billingSettings.hasDisplayPrice()
+                ? new TaxYearOverviewResponse.DisplayPrice(billingSettings.getPriceCents(), billingSettings.getPriceCurrency())
+                : null;
+        return new TaxYearOverviewResponse(currentTaxYear, checkoutEnabled, price, reader.admin(), years);
     }
 
-    public TaxReportSummaryResponse summary(String authUserId, TaxReportFilters filters) {
-        return summarize(loadReportData(authUserId, filters));
+    public TaxReportSummaryResponse summary(TaxReportReader reader, TaxReportFilters filters) {
+        return summarize(loadReportData(reader, filters));
     }
 
     /**
      * The requested export: UTF-8 CSV, where a valid empty result is the header row only, or the PDF
      * report of the summary.
      */
-    public TaxReportExport export(String authUserId, TaxReportExportRequest request) {
-        TaxReportData data = loadReportData(authUserId, request.filters());
+    public TaxReportExport export(TaxReportReader reader, TaxReportExportRequest request) {
+        TaxReportData data = loadReportData(reader, request.filters());
         byte[] content = switch (request.reportType()) {
             case TRANSACTIONS -> utf8(taxReportCsvWriter.transactions(loadTransactions(data), data.accounts()));
             case TRADE_LEDGER -> utf8(taxReportCsvWriter.tradeLedger(
@@ -192,9 +223,39 @@ public class TaxReportService {
         return csv.getBytes(StandardCharsets.UTF_8);
     }
 
-    private void requireValidTaxYear(Integer taxYear) {
+    /** Admins read any year and all years; anyone else needs a PAID pass for the one year requested. */
+    private void requireAccess(TaxReportReader reader, Integer taxYear) {
+        if (reader.admin()) {
+            return;
+        }
+        if (taxYear == null) {
+            throw new ResponseStatusException(
+                    HttpStatus.FORBIDDEN,
+                    "Choose a tax year: a tax year pass unlocks one year at a time"
+            );
+        }
+        taxYearPassService.requirePaidPass(reader.user(), taxYear);
+    }
+
+    /**
+     * Tax years start at {@link #EARLIEST_TAX_YEAR}. Admins also read a year that hasn't started, from trades
+     * logged with a future close date; a pass can't be bought for one, so anyone else stops at the current year.
+     */
+    private void requireValidTaxYear(TaxReportReader reader, Integer taxYear) {
+        if (taxYear == null) {
+            return;
+        }
+        if (reader.admin()) {
+            if (taxYear < EARLIEST_TAX_YEAR) {
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Tax year must be " + EARLIEST_TAX_YEAR + " or later"
+                );
+            }
+            return;
+        }
         int currentTaxYear = currentTaxYear();
-        if (taxYear != null && (taxYear < EARLIEST_TAX_YEAR || taxYear > currentTaxYear)) {
+        if (taxYear < EARLIEST_TAX_YEAR || taxYear > currentTaxYear) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
                     "Tax year must be between " + EARLIEST_TAX_YEAR + " and " + currentTaxYear
@@ -202,9 +263,11 @@ public class TaxReportService {
         }
     }
 
-    private TaxReportData loadReportData(String authUserId, TaxReportFilters requestedFilters) {
+    private TaxReportData loadReportData(TaxReportReader reader, TaxReportFilters requestedFilters) {
         SelectedFilters filters = SelectedFilters.of(requestedFilters);
-        requireValidTaxYear(filters.taxYear());
+        requireValidTaxYear(reader, filters.taxYear());
+        requireAccess(reader, filters.taxYear());
+        String authUserId = reader.user().getAuthId();
 
         ReportAccounts accounts = ReportAccounts.of(accountRepository.findByUserIdOrderByCreatedAtDesc(authUserId));
         if (!filters.accountIds().stream().allMatch(accounts::owns)) {

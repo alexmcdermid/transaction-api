@@ -180,7 +180,9 @@ public class TaxReportPdfWriter {
         document.add(paragraph(
                 TaxReportXlsxWriter.CRA_VIEW_NOTE + " " + deniedLosses
                         + (deniedLosses == 1 ? " losing sale was" : " losing sales were")
-                        + " superficial. " + TaxReportXlsxWriter.PREMIUM_NOTE + " " + TaxReportXlsxWriter.MARGIN_NOTE
+                        + " superficial. "
+                        + (cra.usesProvisionalRates() ? TaxReportXlsxWriter.PROVISIONAL_RATES_NOTE + " " : "")
+                        + TaxReportXlsxWriter.PREMIUM_NOTE + " " + TaxReportXlsxWriter.MARGIN_NOTE
                         + " The Excel workbook has every row behind these totals.",
                 NOTE_FONT,
                 2

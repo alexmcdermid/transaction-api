@@ -89,11 +89,37 @@ class TaxReportXlsxWriterTest {
         throw new AssertionError("No header row starting with " + firstHeader);
     }
 
+    @Test
+    void ratesForDaysAfterTheReportRanAreMarkedProvisional() throws IOException {
+        Trade usd = trade("MSFT").account(margin).quantity("10").prices("100.00", "110.00")
+                .heldBetween(LocalDate.of(2025, 6, 27), LocalDate.of(2025, 8, 1)).build();
+        NavigableMap<LocalDate, BigDecimal> published = new TreeMap<>();
+        published.put(LocalDate.of(2025, 6, 27), new BigDecimal("1.3000"));
+        List<Trade> trades = List.of(usd);
+        TaxReportSummaryResponse summary = TaxReportService.buildSummary(2025, trades, List.of(), accounts, 0);
+        CraTaxReport cra = CraTaxCalculator.compute(2025, trades, accounts, OptionOutcomes.infer(trades),
+                new UsdCadRates.RateTable(published, LocalDate.of(2025, 6, 30)));
+
+        byte[] xlsx = writer.workbook(summary, cra, List.of(), 0, accounts, "2025", LocalDate.of(2025, 6, 30));
+
+        try (ReadableWorkbook workbook = new ReadableWorkbook(new ByteArrayInputStream(xlsx))) {
+            assertThat(workbook.getFirstSheet().read()).anySatisfy(row ->
+                    assertThat(row.getCellAsString(0)).contains(TaxReportXlsxWriter.PROVISIONAL_RATES_NOTE));
+            List<Row> rates = workbook.getSheets().filter(sheet -> sheet.getName().equals("USD-CAD rates"))
+                    .findFirst().orElseThrow().read();
+            Row bought = rowAfter(rates, "Date");
+            assertThat(bought.getCellAsString(2)).contains("Published");
+            Row sold = rates.get(rates.indexOf(bought) + 1);
+            assertThat(sold.getCellAsNumber(1).orElseThrow()).isEqualByComparingTo("1.3000");
+            assertThat(sold.getCellAsString(2)).contains("Provisional: latest published");
+        }
+    }
+
     private static UsdCadRates.RateTable flatRate() {
         NavigableMap<LocalDate, BigDecimal> rates = new TreeMap<>();
         for (LocalDate date = LocalDate.of(2025, 1, 1); date.isBefore(LocalDate.of(2026, 1, 1)); date = date.plusDays(1)) {
             rates.put(date, new BigDecimal("1.3500"));
         }
-        return new UsdCadRates.RateTable(rates);
+        return new UsdCadRates.RateTable(rates, LocalDate.of(2026, 1, 15));
     }
 }

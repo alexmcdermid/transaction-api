@@ -13,15 +13,11 @@ A report can cover one tax year or all years, and can be narrowed to some accoun
 both: for example one ticker in one year gives its average buy and sell prices, premium collected on
 short calls, and margin interest for that year.
 
-**Access:** admin-only for now (`app.security.admin-emails`), so admins can test the reports on their
-own trades before they are sold. Every endpoint calls `UserIdResolver.requireAdmin` and answers
-`403 Admin access required` to everyone else. Reports always read the caller's own trades; an admin
-cannot read another user's reports.
-
-**Next:** a tax year pass (one-time Stripe purchase per tax year, transaction-api PR #33 and
-tradingView PR #52) will replace the admin gate for paying users. Those PRs need rebasing onto this
-API: the tax year moved from the URL path into the filters, and `taxYear: null` (all years) has to
-require a pass for every year it covers, or stay admin-only.
+**Access:** the tax year overview is free for every signed-in user. Summaries and exports need a
+`PAID` tax year pass for the requested year, bought through Stripe (see
+[tax-year-pass.md](tax-year-pass.md)). Admins (`app.security.admin-emails`) read every year without a
+pass, and only admins can run all-years reports (`taxYear: null`). Reports always read the caller's
+own trades; an admin cannot read another user's reports.
 
 ## Data rules
 
@@ -53,7 +49,9 @@ Every field is optional. Fields combine with AND and values within a field with 
 every year.
 
 - `taxYear`: one calendar year, `2000` to the current year, otherwise
-  `400 Tax year must be between 2000 and <current year>`. Null means all years.
+  `400 Tax year must be between 2000 and <current year>`. Admins can also read a year that hasn't
+  started (trades logged with a future close date), so for them only `400 Tax year must be 2000 or
+  later` applies. A pass can't be bought for a year that hasn't started. Null means all years.
 - Accounts work like the trade list's account filter: the selection is `accountIds` plus, when
   `includeUnassigned` is `true`, trades with no account. An empty selection (no ids, and
   `includeUnassigned` not `true`) means every account and unassigned trades too. So:
@@ -68,13 +66,15 @@ every year.
 - Rows sort by `closed_at`, then trade id, so output is deterministic.
 - Every query of one report runs in a single read-only `REPEATABLE READ` transaction, so a trade saved
   while a report runs is either in all of its figures or none.
-- Checks run in this order: request-body validation (`400`), admin (`403`), the tax year (`400`),
-  then account ownership (`403`).
+- Checks run in this order: request-body validation (`400`), the tax year (`400`), access (`403`:
+  admin, or a `PAID` pass for that year), then account ownership (`403`).
 
 ## `GET /api/v1/reports/tax-years`
 
 The year picker: every year with at least one closed trade, plus the current year, newest first.
-`symbols` lists that year's closed-trade symbols alphabetically, for the symbol picker.
+`symbols` lists that year's closed-trade symbols alphabetically, for the symbol picker. Pass fields
+(`checkoutEnabled`, `price`, `allYearsUnlocked`, and per year `passStatus`, `unlocked`, `purchasable`)
+are described in [tax-year-pass.md](tax-year-pass.md#reports-api); the example below leaves them out.
 
 ```json
 {
@@ -341,7 +341,10 @@ excluded; unassigned trades count as taxable). It is an aid for an accountant, n
 - **Currency.** Every amount is converted to CAD at the Bank of Canada daily USD/CAD rate (series
   `FXUSDCAD`) of its own date: purchases at the buy date, sales at the sale date. A day without a rate
   (weekend, holiday) uses the latest earlier business day, up to 7 days back; a longer gap answers
-  `422`. History since 2017 ships in `src/main/resources/fx/bank-of-canada-usd-cad.csv` (source: Bank
+  `422`. A date after the day the report runs hasn't happened yet, so it uses the latest published
+  rate (still checked against the 7-day limit from today), and so does margin interest for a year that
+  hasn't started. The workbook marks those rates `Provisional: latest published`, and the workbook and
+  PDF add a note whenever a report uses one. History since 2017 ships in `src/main/resources/fx/bank-of-canada-usd-cad.csv` (source: Bank
   of Canada); later days come from the app's daily rate feed in `exchange_rates`. Refresh the file
   from `https://www.bankofcanada.ca/valet/observations/FXUSDCAD/json?start_date=2017-01-01` when the
   feed has gaps.
@@ -419,7 +422,7 @@ excluded; unassigned trades count as taxable). It is an aid for an accountant, n
 
 ## Not done yet
 
-- **Paid access** for non-admins: the tax year pass PRs (see the top of this page).
+- **All-years reports for paying users:** a pass covers one year, so all years stays admin-only.
 - **Close reasons on trades** (closed, expired, assigned, exercised), if inference turns out wrong.
 - **Corporate actions, transfers in kind, and other currencies** than USD and CAD.
 - **Saved or custom report definitions.**

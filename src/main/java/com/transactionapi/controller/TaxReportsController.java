@@ -6,8 +6,10 @@ import com.transactionapi.dto.TaxReportFilters;
 import com.transactionapi.dto.TaxReportSummaryResponse;
 import com.transactionapi.dto.TaxYearOverviewResponse;
 import com.transactionapi.security.UserIdResolver;
+import com.transactionapi.service.TaxReportReader;
 import com.transactionapi.service.TaxReportService;
 import com.transactionapi.service.TaxReportService.TaxReportExport;
+import com.transactionapi.service.UserService;
 import jakarta.validation.Valid;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ContentDisposition;
@@ -21,23 +23,29 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * Tax reports over the caller's own trades. Admin-only while reports are tested; the tax year pass will
- * open them to paying users later.
+ * Tax reports over the caller's own trades. The overview is free; summaries and exports need a PAID tax
+ * year pass for the year, except for admins, who read every year and all-years reports.
  */
 @RestController
 public class TaxReportsController {
 
     private final TaxReportService taxReportService;
     private final UserIdResolver userIdResolver;
+    private final UserService userService;
 
-    public TaxReportsController(TaxReportService taxReportService, UserIdResolver userIdResolver) {
+    public TaxReportsController(
+            TaxReportService taxReportService,
+            UserIdResolver userIdResolver,
+            UserService userService
+    ) {
         this.taxReportService = taxReportService;
         this.userIdResolver = userIdResolver;
+        this.userService = userService;
     }
 
     @GetMapping(ApiPaths.REPORTS_TAX_YEARS)
     public TaxYearOverviewResponse overview(Authentication authentication) {
-        return taxReportService.overview(requireAdminUserId(authentication));
+        return taxReportService.overview(resolveReader(authentication));
     }
 
     @PostMapping(ApiPaths.REPORTS_SUMMARY)
@@ -45,7 +53,7 @@ public class TaxReportsController {
             Authentication authentication,
             @RequestBody(required = false) @Valid TaxReportFilters filters
     ) {
-        return taxReportService.summary(requireAdminUserId(authentication), filters);
+        return taxReportService.summary(resolveReader(authentication), filters);
     }
 
     @PostMapping(ApiPaths.REPORTS_EXPORTS)
@@ -53,7 +61,7 @@ public class TaxReportsController {
             Authentication authentication,
             @Valid @RequestBody TaxReportExportRequest request
     ) {
-        TaxReportExport export = taxReportService.export(requireAdminUserId(authentication), request);
+        TaxReportExport export = taxReportService.export(resolveReader(authentication), request);
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType(request.reportType().format().contentType()))
                 .header(
@@ -65,8 +73,11 @@ public class TaxReportsController {
                 .body(export.content());
     }
 
-    private String requireAdminUserId(Authentication authentication) {
-        userIdResolver.requireAdmin(authentication);
-        return userIdResolver.requireUserId(authentication);
+    private TaxReportReader resolveReader(Authentication authentication) {
+        String authId = userIdResolver.requireUserId(authentication);
+        return new TaxReportReader(
+                userService.getOrCreateUser(authId, userIdResolver.resolveEmail(authentication)),
+                userIdResolver.isAdmin(authentication)
+        );
     }
 }

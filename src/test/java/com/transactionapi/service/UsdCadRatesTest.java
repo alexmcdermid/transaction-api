@@ -60,15 +60,31 @@ class UsdCadRatesTest {
 
     @Test
     void aGapLongerThanAWeekIsAnErrorNotAStaleRate() {
-        when(repository.findByBaseCurrencyAndQuoteCurrencyAndEffectiveDateAfterOrderByEffectiveDateAsc(any(), any(), any()))
-                .thenReturn(List.of());
-        UsdCadRates.RateTable rates = new UsdCadRates(repository).load();
+        java.util.NavigableMap<LocalDate, BigDecimal> feedStopped = new java.util.TreeMap<>();
+        feedStopped.put(LocalDate.of(2025, 1, 2), new BigDecimal("1.4000"));
+        UsdCadRates.RateTable rates = new UsdCadRates.RateTable(feedStopped, LocalDate.of(2025, 3, 3));
 
-        assertThatThrownBy(() -> rates.cadPerUsdOn(LocalDate.of(2027, 2, 1)))
+        assertThatThrownBy(() -> rates.cadPerUsdOn(LocalDate.of(2025, 2, 1)))
                 .isInstanceOf(ResponseStatusException.class)
-                .hasMessageContaining("No Bank of Canada USD/CAD rate within 7 days before 2027-02-01");
-        assertThatThrownBy(() -> rates.cadPerUsdOn(LocalDate.of(2016, 12, 30)))
+                .hasMessageContaining("No Bank of Canada USD/CAD rate within 7 days before 2025-02-01");
+        // A date after today checks today's rate, so a stopped feed can't pass as a provisional rate.
+        assertThatThrownBy(() -> rates.cadPerUsdOn(LocalDate.of(2025, 6, 1)))
+                .isInstanceOf(ResponseStatusException.class)
+                .hasMessageContaining("No Bank of Canada USD/CAD rate within 7 days before 2025-03-03");
+        assertThatThrownBy(() -> rates.cadPerUsdOn(LocalDate.of(2025, 1, 1)))
                 .isInstanceOf(ResponseStatusException.class);
+    }
+
+    @Test
+    void datesAndYearsAfterTodayUseTheLatestPublishedRate() {
+        java.util.NavigableMap<LocalDate, BigDecimal> published = new java.util.TreeMap<>();
+        published.put(LocalDate.of(2026, 12, 15), new BigDecimal("1.4400"));
+        published.put(LocalDate.of(2026, 12, 16), new BigDecimal("1.4470"));
+        UsdCadRates.RateTable rates = new UsdCadRates.RateTable(published, LocalDate.of(2026, 12, 17));
+
+        assertThat(rates.cadPerUsdOn(LocalDate.of(2026, 12, 31))).isEqualByComparingTo("1.4470");
+        assertThat(rates.cadPerUsdOn(LocalDate.of(2027, 1, 15))).isEqualByComparingTo("1.4470");
+        assertThat(rates.annualAverageCadPerUsd(2027)).isEqualByComparingTo("1.4470");
     }
 
     @Test
@@ -76,7 +92,7 @@ class UsdCadRatesTest {
         java.util.NavigableMap<LocalDate, BigDecimal> firstHalfOnly = new java.util.TreeMap<>();
         firstHalfOnly.put(LocalDate.of(2025, 1, 2), new BigDecimal("1.4000"));
         firstHalfOnly.put(LocalDate.of(2025, 6, 30), new BigDecimal("1.3600"));
-        UsdCadRates.RateTable rates = new UsdCadRates.RateTable(firstHalfOnly);
+        UsdCadRates.RateTable rates = new UsdCadRates.RateTable(firstHalfOnly, LocalDate.of(2026, 12, 17));
 
         assertThatThrownBy(() -> rates.annualAverageCadPerUsd(2025))
                 .isInstanceOf(ResponseStatusException.class)
