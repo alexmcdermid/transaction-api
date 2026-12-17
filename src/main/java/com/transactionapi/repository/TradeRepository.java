@@ -36,6 +36,19 @@ public interface TradeRepository extends JpaRepository<Trade, UUID>, JpaSpecific
 
     List<Trade> findByUserIdAndClosedAtBetweenOrderByClosedAtDesc(String userId, LocalDate start, LocalDate end);
 
+    @Query("""
+            select t from Trade t
+            where t.userId = :userId
+              and t.marginRate > 0
+              and t.openedAt < :endExclusive
+              and t.closedAt > :startInclusive
+            """)
+    List<Trade> findMarginTradesHeldDuring(
+            @Param("userId") String userId,
+            @Param("startInclusive") LocalDate startInclusive,
+            @Param("endExclusive") LocalDate endExclusive
+    );
+
     Optional<Trade> findByIdAndUserId(UUID id, String userId);
 
     /** Repurchase review candidates: every account, no report filters, inclusive open-date window. */
@@ -47,12 +60,24 @@ public interface TradeRepository extends JpaRepository<Trade, UUID>, JpaSpecific
     );
 
     @Query("""
-        select extract(year from t.closedAt) as taxYear, count(t) as closedTradeCount
-        from Trade t
-        where t.userId = :userId
-        group by extract(year from t.closedAt)
-        """)
-    List<TaxYearTradeCountProjection> countClosedTradesByTaxYear(@Param("userId") String userId);
+            select extract(year from t.closedAt) as taxYear, t.symbol as symbol, count(t) as closedTradeCount
+            from Trade t
+            where t.userId = :userId
+            group by extract(year from t.closedAt), t.symbol
+            """)
+    List<TaxYearSymbolTradeCountProjection> countClosedTradesByTaxYearAndSymbol(@Param("userId") String userId);
+
+    // Row locks taken in id order, so overlapping bulk moves queue up instead of each reading stale dates.
+    // Native SQL because Hibernate renders a JPA write lock as Postgres' FOR NO KEY UPDATE, which H2 rejects.
+    @Query(value = """
+        select t.*
+        from trades t
+        where t.id in (:ids)
+          and t.user_id = :userId
+        order by t.id
+        for update
+        """, nativeQuery = true)
+    List<Trade> findByIdInAndUserIdLockedForUpdate(@Param("ids") Collection<UUID> ids, @Param("userId") String userId);
 
     @Query("select count(t) from Trade t where t.userId = :userId")
     int countByUserId(@Param("userId") String userId);
@@ -292,8 +317,9 @@ public interface TradeRepository extends JpaRepository<Trade, UUID>, JpaSpecific
         Integer getTrades();
     }
 
-    interface TaxYearTradeCountProjection {
+    interface TaxYearSymbolTradeCountProjection {
         Integer getTaxYear();
+        String getSymbol();
         Long getClosedTradeCount();
     }
 }

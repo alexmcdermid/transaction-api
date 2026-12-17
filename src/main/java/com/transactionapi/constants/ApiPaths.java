@@ -15,6 +15,8 @@ public final class ApiPaths {
     public static final String BILLING_STRIPE_WEBHOOK = BILLING + "/stripe/webhook";
     public static final String REPORTS = API_V1 + "/reports";
     public static final String REPORTS_TAX_YEARS = REPORTS + "/tax-years";
+    public static final String REPORTS_SUMMARY = REPORTS + "/summary";
+    public static final String REPORTS_EXPORTS = REPORTS + "/exports";
     public static final String SHARES = API_V1 + "/shares";
     public static final String USERS = API_V1 + "/users";
     public static final String USER_ME = USERS + "/me";

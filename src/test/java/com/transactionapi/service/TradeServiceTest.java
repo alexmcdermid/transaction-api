@@ -1,6 +1,7 @@
 package com.transactionapi.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.transactionapi.constants.AssetType;
@@ -485,6 +486,103 @@ class TradeServiceTest {
                 .satisfies(bucket -> assertThat(bucket.marginFee()).isEqualByComparingTo("10.00"));
         assertThat(summary.monthly()).singleElement()
                 .satisfies(bucket -> assertThat(bucket.marginFee()).isEqualByComparingTo("10.00"));
+    }
+
+    @Test
+    void summaryNetsOnlyTheClosingMonthsMarginOnTheCloseDate() {
+        // $1,000 notional at 36.5% accrues $1.00/day: 17 days in Jan, 29 in Feb, 9 in Mar.
+        createMarginTrade(LocalDate.of(2024, 1, 15), LocalDate.of(2024, 3, 10));
+
+        assertThat(tradeService.summarize(USER_ID, YearMonth.of(2024, 1)).daily()).isEmpty();
+        assertThat(tradeService.summarize(USER_ID, YearMonth.of(2024, 2)).daily()).isEmpty();
+
+        PnlSummaryResponse march = tradeService.summarize(USER_ID, YearMonth.of(2024, 3));
+        assertThat(march.tradeCount()).isEqualTo(1);
+        assertThat(march.totalPnl()).isEqualByComparingTo("91.00");
+        assertThat(march.daily()).singleElement().satisfies(bucket -> {
+            assertThat(bucket.period()).isEqualTo("2024-03-10");
+            assertThat(bucket.trades()).isEqualTo(1);
+            assertThat(bucket.pnl()).isEqualByComparingTo("91.00");
+            assertThat(bucket.marginFee()).isEqualByComparingTo("9.00");
+        });
+        assertThat(march.monthly()).singleElement()
+                .satisfies(bucket -> assertThat(bucket.marginFee()).isEqualByComparingTo("9.00"));
+    }
+
+    @Test
+    void scopedStatsSplitMarginByYearAndKeepRealizedPnlOnTheCloseDate() {
+        // $1 per day, including the open date and excluding the close date.
+        createMarginTrade(LocalDate.of(2026, 12, 1), LocalDate.of(2027, 1, 11));
+
+        AggregateStatsResponse openingYear = tradeService.getScopedAggregateStats(USER_ID, 2026, null, null);
+        assertThat(openingYear.marginFee()).isEqualByComparingTo("31.00");
+        assertThat(openingYear.tradeCount()).isZero();
+        assertThat(openingYear.totalPnl()).isZero();
+
+        AggregateStatsResponse closingYear = tradeService.getScopedAggregateStats(
+                USER_ID, 2027, YearMonth.of(2027, 1), null
+        );
+        assertThat(closingYear.marginFee()).isEqualByComparingTo("10.00");
+        assertThat(closingYear.tradeCount()).isOne();
+        assertThat(closingYear.totalPnl()).isEqualByComparingTo("59.00");
+    }
+
+    @Test
+    void scopedMarginIncludesAnEntireLeapYearAndStopsBeforeJanuaryFirst() {
+        createMarginTrade(LocalDate.of(2027, 12, 31), LocalDate.of(2029, 1, 1));
+
+        assertThat(tradeService.getScopedAggregateStats(USER_ID, 2027, null, null).marginFee())
+                .isEqualByComparingTo("1.00");
+        assertThat(tradeService.getScopedAggregateStats(USER_ID, 2028, null, null).marginFee())
+                .isEqualByComparingTo("366.00");
+        assertThat(tradeService.getScopedAggregateStats(USER_ID, 2029, null, null).marginFee()).isZero();
+        assertThat(tradeService.getScopedAggregateStats("other-user", 2028, null, null).marginFee()).isZero();
+    }
+
+    @Test
+    void extendingTheCloseDateKeepsPriorYearCentsAndJanuaryMatchesTheAnnualCharge() {
+        TradeResponse trade = tradeService.createTrade(new TradeRequest(
+                "MSFT", AssetType.STOCK, Currency.USD, TradeDirection.LONG, 100,
+                new BigDecimal("100.00"), new BigDecimal("100.00"), BigDecimal.ZERO, new BigDecimal("4.00"),
+                null, null, null, null, LocalDate.of(2026, 12, 1), LocalDate.of(2027, 1, 1), null
+        ), USER_ID);
+        assertThat(tradeService.getScopedAggregateStats(USER_ID, 2026, null, null).marginFee())
+                .isEqualByComparingTo("33.97");
+
+        tradeService.moveTradesToClosedAt(List.of(trade.id()), LocalDate.of(2027, 1, 15), USER_ID);
+
+        assertThat(tradeService.getScopedAggregateStats(USER_ID, 2026, null, null).marginFee())
+                .isEqualByComparingTo("33.97");
+        AggregateStatsResponse closingYear = tradeService.getScopedAggregateStats(USER_ID, 2027, null, null);
+        assertThat(closingYear.totalPnl()).isEqualByComparingTo("-49.32");
+        assertThat(closingYear.marginFee()).isEqualByComparingTo("15.35");
+        PnlSummaryResponse january = tradeService.summarize(USER_ID, YearMonth.of(2027, 1));
+        assertThat(january.monthly().getFirst().marginFee()).isEqualByComparingTo(closingYear.marginFee());
+        assertThat(january.totalPnl()).isEqualByComparingTo("-15.35");
+    }
+
+    private void createMarginTrade(LocalDate openedAt, LocalDate closedAt) {
+        tradeService.createTrade(
+                new TradeRequest(
+                        "MSFT",
+                        AssetType.STOCK,
+                        Currency.USD,
+                        TradeDirection.LONG,
+                        10,
+                        new BigDecimal("100.00"),
+                        new BigDecimal("110.00"),
+                        BigDecimal.ZERO,
+                        new BigDecimal("36.50"),
+                        null,
+                        null,
+                        null,
+                        null,
+                        openedAt,
+                        closedAt,
+                        null
+                ),
+                USER_ID
+        );
     }
 
     @Test
@@ -1051,10 +1149,12 @@ class TradeServiceTest {
 
         AggregateStatsResponse stats = tradeService.getAggregateStats(USER_ID);
 
-        assertThat(stats.totalPnl()).isGreaterThan(new BigDecimal("170.00"));
-        assertThat(stats.totalPnl()).isLessThan(new BigDecimal("180.00"));
-        assertThat(stats.tradeCount()).isEqualTo(2);
         assertThat(stats.cadToUsdRate()).isNotNull();
+        // 100 USD from AAPL plus 100 CAD from RY at whatever rate the service loaded, which is live in this test.
+        BigDecimal expectedTotalPnl = new BigDecimal("100.00")
+                .add(new BigDecimal("100.00").multiply(stats.cadToUsdRate()));
+        assertThat(stats.totalPnl()).isCloseTo(expectedTotalPnl, within(new BigDecimal("0.01")));
+        assertThat(stats.tradeCount()).isEqualTo(2);
     }
 
     @Test

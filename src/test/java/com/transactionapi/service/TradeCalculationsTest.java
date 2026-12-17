@@ -130,6 +130,50 @@ class TradeCalculationsTest {
     }
 
     @Test
+    void marginInterestBeforeStopsAtTheEarlierOfTheCutoffAndTheCloseDate() {
+        // 1000 notional at 36.5% accrues 1.00 a day.
+        Trade trade = trade("MSFT").quantity("10").prices("100.00", "110.00").marginRate("36.50")
+                .heldBetween(LocalDate.of(2024, 12, 22), LocalDate.of(2025, 1, 11)).build();
+
+        assertThat(TradeCalculations.marginInterestBefore(trade, LocalDate.of(2024, 12, 22))).isEqualTo("0.00");
+        assertThat(TradeCalculations.marginInterestBefore(trade, LocalDate.of(2025, 1, 1))).isEqualTo("10.00");
+        assertThat(TradeCalculations.marginInterestBefore(trade, LocalDate.of(2026, 1, 1))).isEqualTo("20.00");
+        assertThat(TradeCalculations.marginInterest(trade)).isEqualTo("20.00");
+    }
+
+    @Test
+    void marginInterestAccruedBetweenSplitsAHoldingAcrossCalendarYears() {
+        Trade trade = trade("MSFT").quantity("10").prices("100.00", "110.00").marginRate("36.50")
+                .heldBetween(LocalDate.of(2024, 12, 22), LocalDate.of(2025, 1, 11)).build();
+        LocalDate start2024 = LocalDate.of(2024, 1, 1);
+        LocalDate start2025 = LocalDate.of(2025, 1, 1);
+        LocalDate start2026 = LocalDate.of(2026, 1, 1);
+
+        BigDecimal in2024 = TradeCalculations.marginInterestAccruedBetween(trade, start2024, start2025);
+        BigDecimal in2025 = TradeCalculations.marginInterestAccruedBetween(trade, start2025, start2026);
+
+        assertThat(in2024).isEqualTo("10.00");
+        assertThat(in2025).isEqualTo("10.00");
+        assertThat(TradeCalculations.marginInterestAccruedBetween(trade, start2026, LocalDate.of(2027, 1, 1)))
+                .isEqualTo("0.00");
+    }
+
+    @Test
+    void yearlyMarginSlicesAlwaysAddUpToTheWholeHoldingToTheCent() {
+        // 0.003 a day, so every slice rounds and only cumulative subtraction keeps the total exact.
+        Trade trade = trade("XYZ").quantity("1").prices("1.00", "1.00").marginRate("109.50")
+                .heldBetween(LocalDate.of(2023, 7, 3), LocalDate.of(2025, 2, 14)).build();
+
+        BigDecimal sum = BigDecimal.ZERO;
+        for (int year = 2023; year <= 2025; year++) {
+            sum = sum.add(TradeCalculations.marginInterestAccruedBetween(
+                    trade, LocalDate.of(year, 1, 1), LocalDate.of(year + 1, 1, 1)));
+        }
+
+        assertThat(sum).isEqualByComparingTo(TradeCalculations.marginInterest(trade));
+    }
+
+    @Test
     void notionalIsAbsoluteEntryValueTimesMultiplier() {
         Trade option = trade("AAPL").option(OptionType.CALL, "150", LocalDate.of(2025, 3, 21))
                 .quantity("2").prices("3.10", "1.10").build();

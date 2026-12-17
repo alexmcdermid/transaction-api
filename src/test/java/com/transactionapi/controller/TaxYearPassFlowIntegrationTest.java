@@ -14,7 +14,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import com.jayway.jsonpath.JsonPath;
 import com.stripe.net.Webhook;
 import com.transactionapi.constants.ApiPaths;
-import com.transactionapi.constants.TaxYearReportType;
+import com.transactionapi.constants.TaxReportExportType;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -101,7 +101,7 @@ class TaxYearPassFlowIntegrationTest {
         postSummary(buyer, taxYear)
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.message").value(passRequired));
-        postExport(buyer, taxYear, TaxYearReportType.TRADE_LEDGER)
+        postExport(buyer, taxYear, TaxReportExportType.TRADE_LEDGER)
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.message").value(passRequired));
 
@@ -145,8 +145,11 @@ class TaxYearPassFlowIntegrationTest {
                 .andExpect(jsonPath("$.assetTypes[*].key").value(contains("STOCK", "OPTION_CALL")))
                 .andExpect(jsonPath("$.assetTypes[*].currency").value(contains("USD", "CAD")));
 
-        Map<TaxYearReportType, List<CSVRecord>> exports = new EnumMap<>(TaxYearReportType.class);
-        for (TaxYearReportType reportType : TaxYearReportType.values()) {
+        Map<TaxReportExportType, List<CSVRecord>> exports = new EnumMap<>(TaxReportExportType.class);
+        for (TaxReportExportType reportType : TaxReportExportType.values()) {
+            if (reportType.format() != TaxReportExportType.ExportFormat.CSV) {
+                continue;
+            }
             String csv = postExport(buyer, taxYear, reportType)
                     .andExpect(status().isOk())
                     .andExpect(content().contentType("text/csv;charset=UTF-8"))
@@ -160,7 +163,7 @@ class TaxYearPassFlowIntegrationTest {
             assertThat(csv).doesNotContain(otherUsersTradeId);
             exports.put(reportType, parseCsv(csv));
         }
-        List<CSVRecord> ledger = exports.get(TaxYearReportType.TRADE_LEDGER);
+        List<CSVRecord> ledger = exports.get(TaxReportExportType.TRADE_LEDGER);
         assertThat(ledger).extracting(record -> record.get("trade_id")).containsExactly(usdStockWinId, cadOptionLossId);
         CSVRecord cadOptionLoss = ledger.get(1);
         assertThat(cadOptionLoss.get("currency")).isEqualTo("CAD");
@@ -170,7 +173,7 @@ class TaxYearPassFlowIntegrationTest {
         assertThat(cadOptionLoss.get("exit_price")).isEqualTo("1.1");
         assertThat(cadOptionLoss.get("gross_pnl")).isEqualTo("-430.00");
         assertThat(cadOptionLoss.get("recorded_realized_pnl")).isEqualTo("-432.50");
-        assertThat(exports.get(TaxYearReportType.DISPOSITIONS))
+        assertThat(exports.get(TaxReportExportType.DISPOSITIONS))
                 .extracting(
                         record -> record.get("description"),
                         record -> record.get("currency"),
@@ -183,18 +186,21 @@ class TaxYearPassFlowIntegrationTest {
                         tuple("10 AAPL", "USD", "1655.00", "1500.00", "1.00", "154.00"),
                         tuple("2 SHOP " + taxYear + "-06-20 120 CALL", "CAD", "220.00", "650.00", "2.50", "-432.50")
                 );
-        assertThat(exports.get(TaxYearReportType.ANNUAL_SUMMARY))
+        assertThat(exports.get(TaxReportExportType.ANNUAL_SUMMARY))
                 .filteredOn(record -> record.get("section").equals("TOTAL"))
                 .extracting(record -> record.get("currency"), record -> record.get("net_realized_pnl"))
                 .containsExactly(tuple("CAD", "-432.50"), tuple("USD", "154.00"));
-        assertThat(exports.get(TaxYearReportType.REPURCHASE_REVIEW)).isEmpty();
+        assertThat(exports.get(TaxReportExportType.REPURCHASE_REVIEW)).isEmpty();
+        postExport(buyer, taxYear, TaxReportExportType.PDF_REPORT)
+                .andExpect(status().isOk())
+                .andExpect(content().contentType("application/pdf"));
 
         postSignedWebhook(fullRefundEvent(paymentIntentId)).andExpect(status().isOk());
 
         postSummary(buyer, taxYear)
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.message").value(passRequired));
-        postExport(buyer, taxYear, TaxYearReportType.TRADE_LEDGER)
+        postExport(buyer, taxYear, TaxReportExportType.TRADE_LEDGER)
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.message").value(passRequired));
         getOverview(buyer)
@@ -230,17 +236,17 @@ class TaxYearPassFlowIntegrationTest {
     }
 
     private ResultActions postSummary(String authId, int taxYear) throws Exception {
-        return mockMvc.perform(post(ApiPaths.REPORTS_TAX_YEARS + "/" + taxYear + "/summary")
+        return mockMvc.perform(post(ApiPaths.REPORTS_SUMMARY)
                 .header(USER_ID_HEADER, authId)
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("{}"));
+                .content("{\"taxYear\":" + taxYear + "}"));
     }
 
-    private ResultActions postExport(String authId, int taxYear, TaxYearReportType reportType) throws Exception {
-        return mockMvc.perform(post(ApiPaths.REPORTS_TAX_YEARS + "/" + taxYear + "/exports")
+    private ResultActions postExport(String authId, int taxYear, TaxReportExportType reportType) throws Exception {
+        return mockMvc.perform(post(ApiPaths.REPORTS_EXPORTS)
                 .header(USER_ID_HEADER, authId)
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("{\"reportType\":\"" + reportType.name() + "\"}"));
+                .content("{\"reportType\":\"" + reportType.name() + "\",\"filters\":{\"taxYear\":" + taxYear + "}}"));
     }
 
     /** Starts checkout and returns the pass id that the Payment Link carries as client_reference_id. */

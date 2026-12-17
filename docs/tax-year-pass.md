@@ -52,9 +52,11 @@ REFUNDED   -> (terminal; buying again creates a new PENDING pass)
 ```
 
 **Entitlement:** a user may read a tax year's reports only while a `PAID` pass exists for that user
-and year. `TaxYearPassService.requirePaidPass(user, taxYear)` is the only gate, and every report and
-export endpoint calls it before querying trades. The error is `403` with the stable message
-`Tax year pass required for <year>`.
+and year. `TaxReportService.loadReportData` is the only gate: after validating the tax year, it calls
+`TaxYearPassService.requirePaidPass(user, taxYear)` before querying trades, and the error is `403`
+with the stable message `Tax year pass required for <year>`. Admins (`app.security.admin-emails`) skip
+the pass check. All-years reports (`taxYear: null`) stay admin-only: anyone else gets
+`403 Choose a tax year: a tax year pass unlocks one year at a time`.
 
 `User.premium` is unrelated legacy state and is not used for gating.
 
@@ -272,239 +274,34 @@ returns the Payment Link URL for the browser to open.
 
 ## Reports API
 
-The overview is free. Everything else requires a `PAID` pass for `{taxYear}`. The tax year is the
-calendar year of each trade's `closed_at`. All amounts stay in each trade's **recorded currency**.
-Nothing is FX-converted, and every aggregate row carries a `currency`.
+The report endpoints, filters, summary, position round-ups, CSV exports and PDF report are specified
+in [tax-reports.md](tax-reports.md). This page adds only who may read them:
 
-Reports read only what each trade stores (prices, quantity, fees, `margin_rate`, dates, recorded
-realized P/L) and its account's name and tax-free flag. User preferences such as the tax-estimate
-rates and detailed trade times, account default fees and margin rates (they only prefill new
-trades), and trade history snapshots deliberately play no part.
+- `GET /api/v1/reports/tax-years` is free and adds the pass fields to each year:
 
-### `GET /api/v1/reports/tax-years` (free)
+  ```json
+  {
+    "currentTaxYear": 2026,
+    "checkoutEnabled": true,
+    "price": { "amountCents": 3900, "currency": "CAD" },
+    "allYearsUnlocked": false,
+    "years": [
+      { "taxYear": 2026, "closedTradeCount": 120, "symbols": ["AAPL"], "passStatus": null, "unlocked": false, "purchasable": true },
+      { "taxYear": 2025, "closedTradeCount": 412, "symbols": ["AAPL", "MSFT"], "passStatus": "PAID", "unlocked": true, "purchasable": false }
+    ]
+  }
+  ```
 
-```json
-{
-  "currentTaxYear": 2026,
-  "checkoutEnabled": true,
-  "price": { "amountCents": 3900, "currency": "CAD" },
-  "years": [
-    { "taxYear": 2026, "closedTradeCount": 120, "passStatus": null, "unlocked": false, "purchasable": true },
-    { "taxYear": 2025, "closedTradeCount": 412, "passStatus": "PAID", "unlocked": true, "purchasable": false }
-  ]
-}
-```
-
-- `years` holds every year with at least one closed trade, plus `currentTaxYear`, newest first.
-- `passStatus` is the most significant status for that year (PAID > PROCESSING > PENDING > FAILED >
-  REFUNDED), or `null`.
-- `unlocked` is `passStatus == PAID`.
-- `purchasable` is `checkoutEnabled && !unlocked && passStatus != PROCESSING && 2000 <= taxYear <= currentTaxYear`.
-- `price` is `null` when no display price is configured.
-
-### Report filters (shared request shape)
-
-```json
-{
-  "accountIds": ["5b6ab7cd-..."],
-  "includeUnassigned": true,
-  "symbols": ["AAPL"],
-  "assetTypes": ["STOCK", "OPTION"],
-  "currencies": ["USD", "CAD"],
-  "directions": ["LONG", "SHORT"]
-}
-```
-
-Every field is optional, and an empty body means everything for the year.
-
-- `accountIds`: an empty list means every account. Each requested id must belong to the caller,
-  otherwise `403 Account access denied`. Unowned ids are not silently dropped. Max 100.
-- `includeUnassigned`: trades with no account, added to the selected accounts. **Defaults to
-  `true`** when omitted or null. Explicit `false` excludes them.
-- `symbols`: trimmed and upper-cased, max 100, each at most 12 characters.
-- `assetTypes`, `currencies`, `directions`: an empty list means no filter. Max 10 each.
-- Rows sort by `closed_at`, then trade id, so output is deterministic.
-- Checks run in this order: request-body validation (`400`), the tax year range
-  (`400 Tax year must be between 2000 and <current year>`), the `PAID` pass (`403`), then account
-  ownership (`403`). An invalid body is a `400` even without a pass, and an unowned account id is
+  - `passStatus` is the most significant status for that year (PAID > PROCESSING > PENDING > FAILED >
+    REFUNDED), or `null`.
+  - `unlocked` is `admin || passStatus == PAID`. `allYearsUnlocked` is `admin`.
+  - `purchasable` is `checkoutEnabled && passStatus != PAID && passStatus != PROCESSING &&
+    2000 <= taxYear <= currentTaxYear`. It ignores admin access, so admins can test checkout.
+  - `price` is `null` when no display price is configured.
+- `POST /api/v1/reports/summary` and `POST /api/v1/reports/exports` need a `PAID` pass for
+  `filters.taxYear` (see Entitlement). Checks run in this order: request-body validation (`400`), the
+  tax year range (`400`), the pass (`403`), then account ownership (`403`), so an unowned account id is
   only reported once the year is unlocked.
-
-### `POST /api/v1/reports/tax-years/{taxYear}/summary` (pass required)
-
-Body: report filters (optional). Response:
-
-```json
-{
-  "taxYear": 2025,
-  "tradeCount": 412,
-  "firstClosedOn": "2025-01-03",
-  "lastClosedOn": "2025-12-30",
-  "repurchaseFlagCount": 7,
-  "totals":       [ SummaryRow ],
-  "months":       [ SummaryRow ],
-  "accounts":     [ SummaryRow ],
-  "symbols":      [ SummaryRow ],
-  "assetTypes":   [ SummaryRow ],
-  "taxTreatment": [ SummaryRow ]
-}
-```
-
-A year with no matching trades returns `tradeCount: 0`, empty arrays, and `null` for
-`firstClosedOn` and `lastClosedOn`.
-
-`SummaryRow`, one per group and currency:
-
-```json
-{
-  "key": "2025-01",
-  "label": "2025-01",
-  "currency": "USD",
-  "taxFree": null,
-  "tradeCount": 31,
-  "winningTrades": 19,
-  "losingTrades": 11,
-  "gains": 4210.55,
-  "losses": -1980.10,
-  "fees": 61.25,
-  "marginInterest": 3.10,
-  "netRealizedPnl": 2230.45
-}
-```
-
-| Section | `key` / `label` | Order |
-| --- | --- | --- |
-| `totals` | `ALL` / `All trades` | by currency |
-| `months` | `YYYY-MM` / `YYYY-MM` | chronological, then currency |
-| `accounts` | account id or `UNASSIGNED` / account name or `Unassigned`; `taxFree` set (unassigned = `false`) | label (case-insensitive), then currency, then key |
-| `symbols` | symbol / symbol | `netRealizedPnl` desc, then symbol, then currency |
-| `assetTypes` | `STOCK` / `Stocks`, `OPTION_CALL` / `Calls`, `OPTION_PUT` / `Puts` | that order, then currency |
-| `taxTreatment` | `TAXABLE` / `Taxable accounts`, `TAX_FREE` / `Tax-free accounts` (unassigned trades count as taxable) | that order, then currency |
-
-Currency ties sort by alphabetical ISO code, so `CAD` comes before `USD`.
-
-Metric definitions, applied identically to every group:
-
-- `tradeCount`: closed trades in the group. Breakeven trades (P/L exactly 0) count here but are
-  neither winning nor losing.
-- `winningTrades` / `losingTrades`: recorded realized P/L `> 0` / `< 0`.
-- `gains` / `losses`: sum of recorded realized P/L of winning / losing trades (`losses <= 0`).
-- `fees`: sum of recorded fees.
-- `marginInterest`: sum of estimated margin interest, using the same formula that computes realized
-  P/L (`TradeCalculations.marginInterest`).
-- `netRealizedPnl`: sum of recorded realized P/L (`gains + losses`).
-- All money is scaled to 2 decimals, `HALF_UP`.
-- `taxFree`: only set on `accounts` rows (and `taxTreatment`, where it mirrors the key). It is
-  `null` elsewhere.
-- `repurchaseFlagCount`: distinct loss trades in the repurchase review with at least one match
-  where `possible_same_position` is false.
-
-### `POST /api/v1/reports/tax-years/{taxYear}/exports` (pass required)
-
-```json
-{ "reportType": "TRADE_LEDGER", "filters": { }, "includeNotes": false }
-```
-
-- `reportType` is required: `TRADE_LEDGER`, `DISPOSITIONS`, `ANNUAL_SUMMARY`, or
-  `REPURCHASE_REVIEW`.
-- `filters` is optional (shape above).
-- `includeNotes` only affects `TRADE_LEDGER`. It is a `Boolean`, so omitted or `null` means `false`.
-  It is not a primitive because Jackson 3 fails on `null` primitives (`FAIL_ON_NULL_FOR_PRIMITIVES`
-  is on by default).
-- Response `200`, `Content-Type: text/csv; charset=UTF-8`,
-  `Content-Disposition: attachment; filename="tradelog-<year>-<slug>.csv"`,
-  `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`. The body is CSV whatever the
-  `Accept` header asks for.
-- The frontend calls the API cross-origin, so CORS exposes `Content-Disposition`
-  (`Access-Control-Expose-Headers`, set in both `SecurityConfig` and `CorsConfig`) for it to read the
-  filename.
-- Slugs: `trade-ledger`, `dispositions`, `annual-summary`, `repurchase-review`.
-- A valid empty result returns the header row only.
-
-CSV rules, shared by every export:
-
-- Use Apache Commons CSV (`CSVFormat.DEFAULT`, CRLF records). Never hand-roll quoting.
-- **Formula injection:** text cells (symbols, account names, notes, descriptions, labels) starting
-  with `=`, `+`, `-`, `@`, tab, CR, or LF get a leading `'`. Only the first character is checked.
-  Numeric cells are written as plain decimals and are never prefixed.
-- Decimals use `BigDecimal.toPlainString()`, so there is no exponent notation and no locale
-  grouping. Money always has 2 decimals (`HALF_UP`). Quantities, prices, strikes, and margin rates
-  drop trailing zeros, e.g. `100`, `1.1`, `150`. Dates use ISO `yyyy-MM-dd` and instants ISO-8601
-  UTC. Booleans are `true`/`false`, blank when unknown.
-- UTF-8 without a byte order mark.
-- No auth ids, emails, internal user ids, or Stripe ids. Never log CSV contents or notes.
-
-#### `TRADE_LEDGER`: every filtered closed trade, as recorded
-
-```text
-trade_id,account_id,account_name,account_tax_free,symbol,asset_type,option_type,strike_price,
-expiry_date,currency,direction,quantity,entry_price,exit_price,fees,margin_rate,margin_interest,
-opened_at,closed_at,gross_pnl,recorded_realized_pnl,notes,created_at,updated_at
-```
-
-- `gross_pnl` = `(exit - entry) * quantity * multiplier`, negated for `SHORT`, 2 decimals.
-  `multiplier` is 100 for options and 1 for stocks.
-- `margin_interest` comes from `TradeCalculations.marginInterest`.
-  `recorded_realized_pnl = gross_pnl - fees - margin_interest` as stored on the trade.
-- `notes` is blank unless `includeNotes=true`. The column always exists.
-- Unassigned trades have a blank `account_id`, `account_name` `Unassigned`, and `account_tax_free`
-  `false`.
-
-#### `DISPOSITIONS`: proceeds and cost per closed trade, taxable accounts only
-
-Schedule 3 / Form 8949 style input for an accountant. Trades in tax-free accounts are excluded.
-Unassigned trades are included.
-
-```text
-trade_id,description,symbol,asset_type,position,quantity,opened_on,closed_on,currency,
-proceeds,cost,outlays_and_expenses,gain_loss,account_name
-```
-
-- `description`: stocks `"<qty> <SYMBOL>"`, e.g. `100 AAPL`. Options
-  `"<qty> <SYMBOL> <expiry> <strike> <CALL|PUT>"`, e.g. `2 AAPL 2025-03-21 150 CALL`. Quantities and
-  strikes have trailing zeros stripped.
-- `LONG`: `proceeds = exit * qty * multiplier`, `cost = entry * qty * multiplier`.
-- `SHORT`: `proceeds = entry * qty * multiplier`, `cost = exit * qty * multiplier`.
-- `proceeds` and `cost` are rounded to 2 decimals, `HALF_UP`.
-- `outlays_and_expenses` = recorded fees. A trade records a single fee amount, so buying and selling
-  commissions both land here instead of being split between `cost` and outlays; the gain is the same
-  either way.
-- `gain_loss` = `proceeds - cost - outlays_and_expenses`, so every row foots exactly.
-- Estimated margin interest is left out. It is a cost of borrowing, not of the sale, and an estimate
-  besides; `TRADE_LEDGER` and `ANNUAL_SUMMARY` report it. So `gain_loss` = recorded realized P/L +
-  estimated margin interest, give or take 0.01 from rounding `proceeds` and `cost` separately.
-
-#### `ANNUAL_SUMMARY`: the summary sections as one long-format CSV
-
-```text
-section,key,label,currency,tax_free,trade_count,winning_trades,losing_trades,gains,losses,fees,
-margin_interest,net_realized_pnl
-```
-
-`section` is `TOTAL`, `MONTH`, `ACCOUNT`, `SYMBOL`, `ASSET_TYPE`, or `TAX_TREATMENT`, emitted in
-that order with the same rows and ordering as the JSON summary.
-
-#### `REPURCHASE_REVIEW`: losses with a same-symbol position opened within 30 days
-
-The review list is meant for someone checking superficial loss (CRA) or wash sale (IRS) exposure.
-**No adjustments are applied.**
-
-```text
-loss_trade_id,symbol,loss_closed_on,loss_currency,loss_amount,loss_account_name,match_trade_id,
-match_asset_type,match_direction,match_opened_on,match_account_name,match_account_tax_free,
-days_from_loss,possible_same_position
-```
-
-- **Loss trades** are in the tax year, pass the filters, sit in a taxable account (unassigned
-  counts as taxable), and have recorded realized P/L `< 0`.
-- **Matches** come from all of the caller's trades, in any account including tax-free ones, with
-  report filters **ignored**. A match has the same symbol, a different trade id, and
-  `opened_at` within `[loss.closed_at - 30 days, loss.closed_at + 30 days]` inclusive. The window
-  crosses year boundaries.
-- `days_from_loss` = `match.opened_at - loss.closed_at` in days, signed.
-- `possible_same_position` = the match has the same `opened_at`, account (including both
-  unassigned), and direction as the loss trade. This usually means one position closed in parts.
-- One row per (loss, match) pair, sorted by loss `closed_at`, loss id, match `opened_at`, match id.
-  Losses without matches are omitted.
 
 ## Copy guardrails (UI and docs)
 
@@ -522,30 +319,18 @@ days_from_loss,possible_same_position
   refund delivered before that event matches no pass. It is only logged at `WARN`
   (`... matches no tax year pass ... revoke it by hand`). The pass still unlocks when the checkout
   event arrives, and an operator has to revoke it.
-- **Formula-injection guard:** it checks the leading character only. Every text cell is the account
-  owner's own data, so a crafted value can only reach that owner's spreadsheet.
-- **No UTF-8 BOM:** Excel can mis-decode non-ASCII text, such as accented account names, when it
-  opens the file directly. Importing the file as UTF-8 works.
-- **Trade date, not settlement date:** the tax year follows each trade's `closed_at` date, and
-  trades store no settlement date. CRA places a disposition in the year it settles (T+1), so a trade
-  closed on the last trading day of December can belong to the next CRA tax year.
-- **Deleting an account** unassigns its trades (`ON DELETE SET NULL`), and unassigned trades count as
-  taxable. Deleting a tax-free account therefore moves its trades into `DISPOSITIONS` and the taxable
-  totals. The frontend deletes accounts without a warning.
+- **Report limitations** (settlement dates, CSV quirks, deleted accounts) are in
+  [tax-reports.md](tax-reports.md#known-limitations).
 - **Two checkouts racing:** checkout requests for the same user and year that interleave can each
   create a `PENDING` pass. Paying both leaves two `PAID` passes and no duplicate-payment `WARN`. The
   frontend blocks repeat clicks while a checkout starts, so this takes two tabs within milliseconds.
 
 ## Not done yet
 
-- **FX conversion** (for example, USD trades in CAD at Bank of Canada daily rates). Prod has no
-  egress, and `exchange_rates` only has history from when the app started persisting rates. This
-  needs a historical-rate backfill, probably from the existing FX Lambda into DynamoDB.
-- **Adjusted cost base across lots, assignments, exercises, corporate actions, transfers.** The
-  `Trade` model records closed round trips only.
+- **All-years reports for paying users:** they stay admin-only; a pass covers one year.
 - **Disputes:** `charge.dispute.*` is not handled. Refund or revoke manually.
 - **Admin comps/grants:** use a 100% promotion code for now.
 - **Admin view of passes:** the admin page shows no passes (its `Premium` column is unrelated
   legacy state). Use the Stripe Dashboard and the [Support](#support) SQL.
 - **Alerts** on the [Support](#support) `WARN` lines, for example a CloudWatch Logs metric filter.
-- **Saved or custom report definitions.**
+- **Report features** not done yet are listed in [tax-reports.md](tax-reports.md#not-done-yet).

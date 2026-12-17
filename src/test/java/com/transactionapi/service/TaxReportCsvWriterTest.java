@@ -8,7 +8,7 @@ import static org.assertj.core.api.Assertions.tuple;
 import com.transactionapi.constants.Currency;
 import com.transactionapi.constants.OptionType;
 import com.transactionapi.constants.TradeDirection;
-import com.transactionapi.dto.AnnualSummaryResponse;
+import com.transactionapi.dto.TaxReportSummaryResponse;
 import com.transactionapi.model.Account;
 import com.transactionapi.model.Trade;
 import java.io.IOException;
@@ -24,7 +24,7 @@ import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
 import org.junit.jupiter.api.Test;
 
-class TaxYearCsvWriterTest {
+class TaxReportCsvWriterTest {
 
     private static final String TRADE_LEDGER_HEADER = "trade_id,account_id,account_name,account_tax_free,symbol,"
             + "asset_type,option_type,strike_price,expiry_date,currency,direction,quantity,entry_price,exit_price,fees,"
@@ -37,14 +37,14 @@ class TaxYearCsvWriterTest {
             + "loss_amount,loss_account_name,match_trade_id,match_asset_type,match_direction,match_opened_on,"
             + "match_account_name,match_account_tax_free,days_from_loss,possible_same_position";
 
-    private final TaxYearCsvWriter writer = new TaxYearCsvWriter();
+    private final TaxReportCsvWriter writer = new TaxReportCsvWriter();
     private final Account ibkr = account("IBKR", false);
     private final Account tfsa = account("Wealthsimple TFSA", true);
     private final ReportAccounts reportAccounts = ReportAccounts.of(List.of(ibkr, tfsa));
 
     @Test
     void emptyResultsAreTheExactHeaderRowOnly() {
-        AnnualSummaryResponse emptySummary = TaxYearReportService.buildSummary(2025, List.of(), reportAccounts, 0);
+        TaxReportSummaryResponse emptySummary = TaxReportService.buildSummary(2025, List.of(), List.of(), reportAccounts, 0);
 
         assertThat(writer.tradeLedger(List.of(), reportAccounts, true)).isEqualTo(TRADE_LEDGER_HEADER + "\r\n");
         assertThat(writer.dispositions(List.of(), reportAccounts)).isEqualTo(DISPOSITIONS_HEADER + "\r\n");
@@ -151,8 +151,8 @@ class TaxYearCsvWriterTest {
         Trade loss = trade("-X").account(formulaAccount).heldBetween(LocalDate.of(2025, 6, 1), LocalDate.of(2025, 6, 15))
                 .realizedPnl("-25.50").build();
         Trade rebuy = trade("-X").heldBetween(LocalDate.of(2025, 6, 10), LocalDate.of(2025, 6, 20)).build();
-        AnnualSummaryResponse summary = TaxYearReportService.buildSummary(2025, List.of(loss), accountsWithFormula, 0);
-        List<RepurchaseMatch> matches = TaxYearReportService.reviewRepurchases(
+        TaxReportSummaryResponse summary = TaxReportService.buildSummary(2025, List.of(loss), List.of(), accountsWithFormula, 0);
+        List<RepurchaseMatch> matches = TaxReportService.reviewRepurchases(
                 List.of(loss), List.of(loss, rebuy), accountsWithFormula);
 
         List<CSVRecord> summaryRecords = parse(writer.annualSummary(summary));
@@ -179,11 +179,11 @@ class TaxYearCsvWriterTest {
     @Test
     void textGuardPrefixesEveryFormulaTrigger() {
         assertThat(List.of("=1+2", "+1", "-1", "@A1", "\tx", "\rx", "\nx"))
-                .allSatisfy(value -> assertThat(TaxYearCsvWriter.text(value)).isEqualTo("'" + value));
-        assertThat(TaxYearCsvWriter.text("AAPL")).isEqualTo("AAPL");
-        assertThat(TaxYearCsvWriter.text("1-800")).isEqualTo("1-800");
-        assertThat(TaxYearCsvWriter.text("")).isEmpty();
-        assertThat(TaxYearCsvWriter.text(null)).isEmpty();
+                .allSatisfy(value -> assertThat(TaxReportCsvWriter.text(value)).isEqualTo("'" + value));
+        assertThat(TaxReportCsvWriter.text("AAPL")).isEqualTo("AAPL");
+        assertThat(TaxReportCsvWriter.text("1-800")).isEqualTo("1-800");
+        assertThat(TaxReportCsvWriter.text("")).isEmpty();
+        assertThat(TaxReportCsvWriter.text(null)).isEmpty();
     }
 
     @Test
@@ -241,7 +241,7 @@ class TaxYearCsvWriterTest {
         Trade shortStock = trade("TSLA").direction(TradeDirection.SHORT).quantity("50").prices("200.00", "210.00")
                 .fees("0.50").build();
 
-        TaxYearCsvWriter.Disposition disposition = TaxYearCsvWriter.disposition(shortStock);
+        TaxReportCsvWriter.Disposition disposition = TaxReportCsvWriter.disposition(shortStock);
 
         assertThat(disposition.proceeds()).isEqualTo("10000.00");
         assertThat(disposition.cost()).isEqualTo("10500.00");
@@ -301,10 +301,10 @@ class TaxYearCsvWriterTest {
         Trade halfShare = trade("BTC").quantity("0.5000000000").prices("10.00", "10.01").build();
         Trade thirdShare = trade("XYZ").quantity("0.3").prices("1.115", "1.125").build();
 
-        TaxYearCsvWriter.Disposition half = TaxYearCsvWriter.disposition(halfShare);
-        TaxYearCsvWriter.Disposition third = TaxYearCsvWriter.disposition(thirdShare);
+        TaxReportCsvWriter.Disposition half = TaxReportCsvWriter.disposition(halfShare);
+        TaxReportCsvWriter.Disposition third = TaxReportCsvWriter.disposition(thirdShare);
 
-        assertThat(TaxYearCsvWriter.description(halfShare)).isEqualTo("0.5 BTC");
+        assertThat(TaxReportCsvWriter.description(halfShare)).isEqualTo("0.5 BTC");
         assertThat(half.proceeds()).isEqualTo("5.01");
         assertThat(half.cost()).isEqualTo("5.00");
         assertThat(half.gainLoss()).isEqualTo("0.01");
@@ -362,13 +362,13 @@ class TaxYearCsvWriterTest {
     @Test
     void annualSummaryEmitsEverySectionInJsonOrder() {
         LocalDate expiry = LocalDate.of(2025, 12, 19);
-        AnnualSummaryResponse summary = TaxYearReportService.buildSummary(2025, List.of(
+        TaxReportSummaryResponse summary = TaxReportService.buildSummary(2025, List.of(
                 trade("AAPL").account(ibkr).closedOn(LocalDate.of(2025, 2, 3)).realizedPnl("100.00").build(),
                 trade("SHOP").account(tfsa).currency(Currency.CAD).closedOn(LocalDate.of(2025, 1, 6)).realizedPnl("-40.00")
                         .build(),
                 trade("SPY").option(OptionType.PUT, "500", expiry).closedOn(LocalDate.of(2025, 2, 10)).fees("1.30")
                         .realizedPnl("12.34").build()
-        ), reportAccounts, 3);
+        ), List.of(), reportAccounts, 3);
 
         List<CSVRecord> records = parse(writer.annualSummary(summary));
 
@@ -378,6 +378,8 @@ class TaxYearCsvWriterTest {
                 .containsExactly(
                         tuple("TOTAL", "ALL", "CAD", ""),
                         tuple("TOTAL", "ALL", "USD", ""),
+                        tuple("YEAR", "2025", "CAD", ""),
+                        tuple("YEAR", "2025", "USD", ""),
                         tuple("MONTH", "2025-01", "CAD", ""),
                         tuple("MONTH", "2025-02", "USD", ""),
                         tuple("ACCOUNT", ibkr.getId().toString(), "USD", "false"),
@@ -405,6 +407,106 @@ class TaxYearCsvWriterTest {
     }
 
     @Test
+    void annualSummaryEndsWithMarginInterestAccruedInTheYear() {
+        // 1000 notional at 36.5% accrues 1.00 a day: 10 days fall in 2024 and 10 in 2025.
+        Trade acrossYearEnd = trade("MSFT").quantity("10").prices("100.00", "110.00").marginRate("36.50")
+                .heldBetween(LocalDate.of(2024, 12, 22), LocalDate.of(2025, 1, 11)).build();
+        TaxReportSummaryResponse summary = TaxReportService.buildSummary(
+                2025, List.of(acrossYearEnd), List.of(acrossYearEnd), reportAccounts, 0);
+
+        CSVRecord marginRecord = parse(writer.annualSummary(summary)).getLast();
+
+        assertThat(marginRecord.toMap()).isEqualTo(Map.ofEntries(
+                Map.entry("section", "MARGIN_INTEREST_ACCRUED"),
+                Map.entry("key", "2025"),
+                Map.entry("label", "Margin interest accrued in 2025"),
+                Map.entry("currency", "USD"),
+                Map.entry("tax_free", ""),
+                Map.entry("trade_count", "1"),
+                Map.entry("winning_trades", ""),
+                Map.entry("losing_trades", ""),
+                Map.entry("gains", ""),
+                Map.entry("losses", ""),
+                Map.entry("fees", ""),
+                Map.entry("margin_interest", "10.00"),
+                Map.entry("net_realized_pnl", "")
+        ));
+    }
+
+    @Test
+    void allYearsAnnualSummaryLabelsMarginInterestForAllYears() {
+        Trade acrossYearEnd = trade("MSFT").quantity("10").prices("100.00", "110.00").marginRate("36.50")
+                .heldBetween(LocalDate.of(2024, 12, 22), LocalDate.of(2025, 1, 11)).build();
+        TaxReportSummaryResponse summary = TaxReportService.buildSummary(
+                null, List.of(acrossYearEnd), List.of(acrossYearEnd), reportAccounts, 0);
+
+        CSVRecord marginRecord = parse(writer.annualSummary(summary)).getLast();
+
+        assertThat(marginRecord.get("key")).isEqualTo("ALL");
+        assertThat(marginRecord.get("label")).isEqualTo("Margin interest accrued, all years");
+        assertThat(marginRecord.get("margin_interest")).isEqualTo("20.00");
+    }
+
+    @Test
+    void positionSummaryWritesOneRoundUpRowPerPosition() {
+        LocalDate expiry = LocalDate.of(2025, 6, 20);
+        List<Trade> trades = List.of(
+                trade("-X").quantity("10").prices("100.00", "110.00").fees("1.00")
+                        .heldBetween(LocalDate.of(2025, 3, 1), LocalDate.of(2025, 3, 11)).build(),
+                trade("AAPL").option(OptionType.CALL, "150", expiry).direction(TradeDirection.SHORT)
+                        .quantity("2").prices("3.10", "1.10").build()
+        );
+
+        String csv = writer.positionSummary(TaxReportService.summarizePositions(trades));
+
+        assertThat(csv).startsWith("symbol,instrument,direction,currency,trade_count,winning_trades,losing_trades,"
+                + "quantity,average_buy_price,average_sell_price,total_bought,total_sold,fees,margin_interest,"
+                + "net_realized_pnl,average_net_pnl_per_trade,average_net_pnl_per_unit,average_days_held\r\n");
+        assertThat(parse(csv)).extracting(CSVRecord::toMap).containsExactly(
+                Map.ofEntries(
+                        Map.entry("symbol", "'-X"),
+                        Map.entry("instrument", "STOCK"),
+                        Map.entry("direction", "LONG"),
+                        Map.entry("currency", "USD"),
+                        Map.entry("trade_count", "1"),
+                        Map.entry("winning_trades", "1"),
+                        Map.entry("losing_trades", "0"),
+                        Map.entry("quantity", "10"),
+                        Map.entry("average_buy_price", "100"),
+                        Map.entry("average_sell_price", "110"),
+                        Map.entry("total_bought", "1000.00"),
+                        Map.entry("total_sold", "1100.00"),
+                        Map.entry("fees", "1.00"),
+                        Map.entry("margin_interest", "0.00"),
+                        Map.entry("net_realized_pnl", "99.00"),
+                        Map.entry("average_net_pnl_per_trade", "99.00"),
+                        Map.entry("average_net_pnl_per_unit", "9.90"),
+                        Map.entry("average_days_held", "10.0")
+                ),
+                Map.ofEntries(
+                        Map.entry("symbol", "AAPL"),
+                        Map.entry("instrument", "OPTION_CALL"),
+                        Map.entry("direction", "SHORT"),
+                        Map.entry("currency", "USD"),
+                        Map.entry("trade_count", "1"),
+                        Map.entry("winning_trades", "1"),
+                        Map.entry("losing_trades", "0"),
+                        Map.entry("quantity", "2"),
+                        Map.entry("average_buy_price", "1.1"),
+                        Map.entry("average_sell_price", "3.1"),
+                        Map.entry("total_bought", "220.00"),
+                        Map.entry("total_sold", "620.00"),
+                        Map.entry("fees", "0.00"),
+                        Map.entry("margin_interest", "0.00"),
+                        Map.entry("net_realized_pnl", "400.00"),
+                        Map.entry("average_net_pnl_per_trade", "400.00"),
+                        Map.entry("average_net_pnl_per_unit", "200.00"),
+                        Map.entry("average_days_held", "0.0")
+                )
+        );
+    }
+
+    @Test
     void repurchaseReviewWritesOneRowPerLossAndMatchPair() {
         Trade loss = trade("AAPL").account(ibkr).heldBetween(LocalDate.of(2025, 6, 1), LocalDate.of(2025, 6, 15))
                 .realizedPnl("-25.00").build();
@@ -412,7 +514,7 @@ class TaxYearCsvWriterTest {
                 .build();
         Trade taxFreeRebuy = trade("AAPL").account(tfsa).direction(TradeDirection.SHORT)
                 .heldBetween(LocalDate.of(2025, 6, 20), LocalDate.of(2025, 7, 2)).build();
-        List<RepurchaseMatch> matches = TaxYearReportService.reviewRepurchases(
+        List<RepurchaseMatch> matches = TaxReportService.reviewRepurchases(
                 List.of(loss), List.of(loss, remainder, taxFreeRebuy), reportAccounts);
 
         List<CSVRecord> records = parse(writer.repurchaseReview(matches, reportAccounts));

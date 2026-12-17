@@ -31,10 +31,13 @@ import java.time.YearMonth;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.springframework.data.domain.Page;
@@ -86,6 +89,46 @@ public class TradeService {
         Trade saved = tradeRepository.saveAndFlush(trade);
         recordHistory(saved, TradeHistoryAction.EDIT);
         return toResponse(saved);
+    }
+
+    /**
+     * Moves every given trade to one close date, all or nothing. An option whose expiry was its close
+     * date keeps them together; any other expiry stays put. Trades already on the date are left untouched.
+     */
+    public List<TradeResponse> moveTradesToClosedAt(List<UUID> tradeIds, LocalDate closedAt, String userId) {
+        Set<UUID> uniqueTradeIds = new LinkedHashSet<>(tradeIds);
+        List<Trade> trades = tradeRepository.findByIdInAndUserIdLockedForUpdate(uniqueTradeIds, userId);
+        if (trades.size() != uniqueTradeIds.size()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Trade not found");
+        }
+
+        List<String> symbolsOpenedAfterClosedAt = trades.stream()
+                .filter(trade -> trade.getOpenedAt().isAfter(closedAt))
+                .map(Trade::getSymbol)
+                .toList();
+        if (!symbolsOpenedAfterClosedAt.isEmpty()) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Close date cannot be before open date: " + String.join(", ", symbolsOpenedAfterClosedAt)
+            );
+        }
+
+        List<Trade> movedTrades = new ArrayList<>();
+        for (Trade trade : trades) {
+            if (closedAt.equals(trade.getClosedAt())) {
+                continue;
+            }
+            if (trade.getAssetType() == AssetType.OPTION && Objects.equals(trade.getExpiryDate(), trade.getClosedAt())) {
+                trade.setExpiryDate(closedAt);
+            }
+            trade.setClosedAt(closedAt);
+            trade.setRealizedPnl(calculatePnl(trade));
+            movedTrades.add(trade);
+        }
+        tradeRepository.saveAllAndFlush(movedTrades)
+                .forEach(trade -> recordHistory(trade, TradeHistoryAction.EDIT));
+
+        return trades.stream().map(this::toResponse).toList();
     }
 
     public PagedResponse<TradeResponse> listTrades(String userId, int page, int size) {
@@ -248,6 +291,9 @@ public class TradeService {
                 .toList();
     }
 
+    /**
+     * Calendar buckets net only the closing month's margin on the close date.
+     */
     public PnlSummaryResponse summarize(String userId, YearMonth month) {
         List<Trade> trades;
         if (month != null) {
@@ -258,52 +304,37 @@ public class TradeService {
             trades = tradeRepository.findAllForUser(userId);
         }
         BigDecimal cadToUsdRate = exchangeRateService.cadToUsd();
-        BigDecimal total = sumPnl(trades, cadToUsdRate);
-        BigDecimal totalNotional = sumNotional(trades, cadToUsdRate);
-        BigDecimal pnlPercent = computePnlPercent(total, totalNotional);
 
-        Map<LocalDate, List<Trade>> byDay = trades.stream()
-                .collect(Collectors.groupingBy(Trade::getClosedAt));
+        Map<LocalDate, PnlBucketTotals> byDay = new TreeMap<>(Comparator.reverseOrder());
+        Map<YearMonth, PnlBucketTotals> byMonth = new TreeMap<>(Comparator.reverseOrder());
+        for (Trade trade : trades) {
+            LocalDate closingMonthStart = trade.getClosedAt().withDayOfMonth(1);
+            BigDecimal priorMargin = marginInUsdBefore(trade, closingMonthStart, cadToUsdRate);
+            BigDecimal marginFee = marginInUsdBefore(trade, trade.getClosedAt(), cadToUsdRate).subtract(priorMargin);
+            BigDecimal pnl = toUsd(trade, cadToUsdRate).add(priorMargin);
+            BigDecimal notional = toUsdNotional(trade, cadToUsdRate);
+            byDay.computeIfAbsent(trade.getClosedAt(), key -> new PnlBucketTotals())
+                    .addTrade(pnl, notional, marginFee);
+            byMonth.computeIfAbsent(YearMonth.from(trade.getClosedAt()), key -> new PnlBucketTotals())
+                    .addTrade(pnl, notional, marginFee);
+        }
+
         List<PnlBucketResponse> daily = byDay.entrySet().stream()
-                .sorted(Map.Entry.<LocalDate, List<Trade>>comparingByKey().reversed())
-                .map(entry -> {
-                    BigDecimal dayPnl = sumPnl(entry.getValue(), cadToUsdRate);
-                    BigDecimal dayNotional = sumNotional(entry.getValue(), cadToUsdRate);
-                    BigDecimal dayPercent = computePnlPercent(dayPnl, dayNotional);
-                    BigDecimal dayMarginFee = sumMarginFees(entry.getValue(), cadToUsdRate);
-                    return new PnlBucketResponse(
-                            entry.getKey().toString(),
-                            dayPnl,
-                            entry.getValue().size(),
-                            dayPercent,
-                            dayMarginFee
-                    );
-                })
+                .map(entry -> entry.getValue().toResponse(entry.getKey().toString()))
                 .toList();
-
-        Map<YearMonth, List<Trade>> byMonth = trades.stream()
-                .collect(Collectors.groupingBy(t -> YearMonth.from(t.getClosedAt())));
         List<PnlBucketResponse> monthly = byMonth.entrySet().stream()
-                .sorted(Map.Entry.<YearMonth, List<Trade>>comparingByKey().reversed())
-                .map(entry -> {
-                    BigDecimal monthPnl = sumPnl(entry.getValue(), cadToUsdRate);
-                    BigDecimal monthNotional = sumNotional(entry.getValue(), cadToUsdRate);
-                    BigDecimal monthPercent = computePnlPercent(monthPnl, monthNotional);
-                    BigDecimal monthMarginFee = sumMarginFees(entry.getValue(), cadToUsdRate);
-                    return new PnlBucketResponse(
-                            entry.getKey().toString(),
-                            monthPnl,
-                            entry.getValue().size(),
-                            monthPercent,
-                            monthMarginFee
-                    );
-                })
+                .map(entry -> entry.getValue().toResponse(entry.getKey().toString()))
                 .toList();
+        BigDecimal total = monthly.stream()
+                .map(PnlBucketResponse::pnl)
+                .reduce(BigDecimal.ZERO, BigDecimal::add)
+                .setScale(2, RoundingMode.HALF_UP);
+        BigDecimal totalNotional = sumNotional(trades, cadToUsdRate);
 
         return new PnlSummaryResponse(
                 total,
                 trades.size(),
-                pnlPercent,
+                computePnlPercent(total, totalNotional),
                 daily,
                 monthly,
                 cadToUsdRate,
@@ -373,12 +404,14 @@ public class TradeService {
                 exchangeRateService.lastUpdatedOn(),
                 null,
                 null,
+                null,
                 null
         );
     }
 
     /**
      * Scoped aggregate stats for a year.
+     * Margin accrues while a position is held. Realized P/L and trade counts follow its close date.
      * When month is provided, best day is computed for that month.
      * When day is provided, best day is that exact day.
      */
@@ -453,7 +486,8 @@ public class TradeService {
                 exchangeRateService.lastUpdatedOn(),
                 scopedYear,
                 scopedMonth != null ? scopedMonth.toString() : null,
-                day != null ? day.toString() : null
+                day != null ? day.toString() : null,
+                sumMarginAccrued(userId, startDate, endDate, cadToUsdRate)
         );
     }
 
@@ -946,6 +980,17 @@ public class TradeService {
                 .setScale(2, RoundingMode.HALF_UP);
     }
 
+    private BigDecimal sumMarginAccrued(
+            String userId, LocalDate startInclusive, LocalDate endExclusive, BigDecimal cadToUsdRate
+    ) {
+        // Subtract cumulative charges so extending a trade cannot change an earlier year's cents.
+        return tradeRepository.findMarginTradesHeldDuring(userId, startInclusive, endExclusive).stream()
+                .map(trade -> marginInUsdBefore(trade, endExclusive, cadToUsdRate)
+                        .subtract(marginInUsdBefore(trade, startInclusive, cadToUsdRate)))
+                .reduce(BigDecimal.ZERO, BigDecimal::add)
+                .setScale(2, RoundingMode.HALF_UP);
+    }
+
     private BigDecimal sumPnl(List<Trade> trades, BigDecimal cadToUsdRate) {
         return trades.stream()
                 .map(trade -> toUsd(trade, cadToUsdRate))
@@ -962,25 +1007,18 @@ public class TradeService {
                 .setScale(2, RoundingMode.HALF_UP);
     }
 
-    private BigDecimal sumMarginFees(List<Trade> trades, BigDecimal cadToUsdRate) {
-        return trades.stream()
-                .map(trade -> toUsdMarginFee(trade, cadToUsdRate))
-                .filter(Objects::nonNull)
-                .reduce(BigDecimal.ZERO, BigDecimal::add)
-                .setScale(2, RoundingMode.HALF_UP);
-    }
-
     private BigDecimal toUsd(Trade trade, BigDecimal cadToUsdRate) {
-        Currency currency = trade.getCurrency() == null ? Currency.USD : trade.getCurrency();
-        BigDecimal rate = currency == Currency.CAD ? cadToUsdRate : BigDecimal.ONE;
-        return trade.getRealizedPnl().multiply(rate).setScale(2, RoundingMode.HALF_UP);
+        return toUsdAmount(trade, trade.getRealizedPnl(), cadToUsdRate);
     }
 
-    private BigDecimal toUsdMarginFee(Trade trade, BigDecimal cadToUsdRate) {
-        BigDecimal marginFee = TradeCalculations.marginInterest(trade);
+    private BigDecimal marginInUsdBefore(Trade trade, LocalDate endExclusive, BigDecimal cadToUsdRate) {
+        return toUsdAmount(trade, TradeCalculations.marginInterestBefore(trade, endExclusive), cadToUsdRate);
+    }
+
+    private BigDecimal toUsdAmount(Trade trade, BigDecimal amount, BigDecimal cadToUsdRate) {
         Currency currency = trade.getCurrency() == null ? Currency.USD : trade.getCurrency();
         BigDecimal rate = currency == Currency.CAD ? cadToUsdRate : BigDecimal.ONE;
-        return marginFee.multiply(rate).setScale(2, RoundingMode.HALF_UP);
+        return amount.multiply(rate).setScale(2, RoundingMode.HALF_UP);
     }
 
     private BigDecimal toUsdNotional(Trade trade, BigDecimal cadToUsdRate) {
@@ -994,7 +1032,7 @@ public class TradeService {
         return notional;
     }
 
-    private BigDecimal computePnlPercent(BigDecimal totalPnl, BigDecimal totalNotional) {
+    private static BigDecimal computePnlPercent(BigDecimal totalPnl, BigDecimal totalNotional) {
         if (totalPnl == null || totalNotional == null) {
             return null;
         }
@@ -1033,5 +1071,32 @@ public class TradeService {
                 trade.getCreatedAt(),
                 trade.getUpdatedAt()
         );
+    }
+
+    private static final class PnlBucketTotals {
+        private BigDecimal pnl = BigDecimal.ZERO;
+        private BigDecimal notional = BigDecimal.ZERO;
+        private BigDecimal marginFee = BigDecimal.ZERO;
+        private int trades;
+
+        private void addTrade(BigDecimal tradePnl, BigDecimal tradeNotional, BigDecimal tradeMarginFee) {
+            pnl = pnl.add(tradePnl);
+            if (tradeNotional != null) {
+                notional = notional.add(tradeNotional);
+            }
+            marginFee = marginFee.add(tradeMarginFee);
+            trades++;
+        }
+
+        private PnlBucketResponse toResponse(String period) {
+            BigDecimal roundedPnl = pnl.setScale(2, RoundingMode.HALF_UP);
+            return new PnlBucketResponse(
+                    period,
+                    roundedPnl,
+                    trades,
+                    computePnlPercent(roundedPnl, notional.setScale(2, RoundingMode.HALF_UP)),
+                    marginFee.setScale(2, RoundingMode.HALF_UP)
+            );
+        }
     }
 }

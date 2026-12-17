@@ -30,9 +30,9 @@
 ### Authenticated
 - `GET /api/v1/billing/tax-year-passes` — the caller's tax year passes, newest tax year first
 - `POST /api/v1/billing/tax-year-passes/{taxYear}/checkout` — returns the Stripe Payment Link URL for that tax year
-- `GET /api/v1/reports/tax-years` — tax years with closed trades, their pass status and whether checkout is available (free)
-- `POST /api/v1/reports/tax-years/{taxYear}/summary` — annual summary for that tax year (requires a `PAID` tax year pass)
-- `POST /api/v1/reports/tax-years/{taxYear}/exports` — CSV export for that tax year (requires a `PAID` tax year pass)
+- `GET /api/v1/reports/tax-years` — tax years with closed trades, each year's symbols, pass status and whether checkout is available (free)
+- `POST /api/v1/reports/summary` — summary of the caller's closed trades, filtered by tax year, accounts, symbols, asset types, currencies and directions (requires a `PAID` pass for that tax year; admins need none and may omit the year for all years)
+- `POST /api/v1/reports/exports` — the same filters as a CSV export (trade ledger, dispositions, annual summary, position summary, repurchase review) or a PDF report (same access as the summary)
 - `GET /api/v1/trades` — list trades for the caller
 - `GET /api/v1/trades/paged` — paginated trades with optional month filter
 - `POST /api/v1/trades` — create a trade (stocks or options, long or short)
@@ -44,6 +44,8 @@
 
 ### Admin Only
 - `GET /api/v1/admin/users` — list users
+
+Tax reports always read the caller's own trades. Admins read every year and all-years reports without a pass. See [docs/tax-reports.md](docs/tax-reports.md) and [docs/tax-year-pass.md](docs/tax-year-pass.md).
 
 Trade fields are intentionally minimal: symbol, asset type (stock/option), currency (USD/CAD), direction (long/short), quantity, entry/exit prices, fees, open/close dates, notes, and option-specific details (type/strike/expiry). Realized P/L is calculated server-side on create/update.
 
@@ -226,6 +228,20 @@ Important behavior:
 - Neon is not scaled by this lifecycle. Only dev App Runner services are paused/resumed.
 - Pausing App Runner reduces idle service cost, but it does not delete the services, ECR repos, custom domains, logs, or Neon databases.
 
+### AI PR Review
+
+Comment on a PR to get an AI code review: a summary plus inline comments, like Copilot's reviewer. It only comments, never approves or blocks.
+
+```text
+/ai-review [light|standard|deep|security] [anthropic|openai|both]
+```
+
+- The workflow calls the shared [alexmcdermid/ai-review](https://github.com/alexmcdermid/ai-review) action at `@main`. Tiers, models, and prices live there, in `REVIEW_TIERS`; its [architecture doc](https://github.com/alexmcdermid/ai-review/blob/main/docs/architecture.md) describes each tier.
+- Defaults to `standard` with both providers. Override with the action's `default-tier` and `default-providers` inputs in `.github/workflows/ai-review.yml`.
+- Only the repo owner can trigger it. Comments from anyone else, collaborators and bots included, are ignored. Each review's footer shows the model, tokens, and estimated cost.
+- Secrets: `ANTHROPIC_REVIEWER_API_KEY` and `OPENAI_API_REVIEWER_KEY`. They are dedicated keys, so review spend shows separately in each provider's usage console.
+- Comment-triggered workflows run from `main`, so workflow changes take effect after merge.
+
 ### Required GitHub Secrets (Dev)
 - `AWS_REGION`
 - `AWS_ROLE_ARN`
@@ -301,6 +317,8 @@ Keep the existing deploy permissions as well:
 If `deploy-pr-dev` fails with `AccessDeniedException` for `apprunner:ResumeService`, the role was assumed successfully and the issue is the identity policy attached to the GitHub Actions role, not the OIDC trust policy.
 
 ## Architecture
+
+Diagrams for both repos: [docs/architecture.md](docs/architecture.md).
 
 ### Dev App Runner PR Lifecycle
 - Goal: leave Neon running, but pause dev frontend/backend App Runner when shared dev is idle.

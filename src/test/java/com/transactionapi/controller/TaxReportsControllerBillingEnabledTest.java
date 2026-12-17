@@ -37,7 +37,7 @@ import org.springframework.test.web.servlet.MockMvc;
         "app.billing.tax-year-pass.price-cents=3900",
         "app.billing.tax-year-pass.price-currency=CAD"
 })
-class ReportsControllerBillingEnabledTest {
+class TaxReportsControllerBillingEnabledTest {
 
     @Autowired
     private MockMvc mockMvc;
