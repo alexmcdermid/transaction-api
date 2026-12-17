@@ -72,6 +72,18 @@ class UsdCadRatesTest {
     }
 
     @Test
+    void aFinishedYearWithRatesMissingAtEitherEndHasNoAverage() {
+        java.util.NavigableMap<LocalDate, BigDecimal> firstHalfOnly = new java.util.TreeMap<>();
+        firstHalfOnly.put(LocalDate.of(2025, 1, 2), new BigDecimal("1.4000"));
+        firstHalfOnly.put(LocalDate.of(2025, 6, 30), new BigDecimal("1.3600"));
+        UsdCadRates.RateTable rates = new UsdCadRates.RateTable(firstHalfOnly);
+
+        assertThatThrownBy(() -> rates.annualAverageCadPerUsd(2025))
+                .isInstanceOf(ResponseStatusException.class)
+                .hasMessageContaining("Bank of Canada USD/CAD rates for 2025 are incomplete (2025-01-02 to 2025-06-30)");
+    }
+
+    @Test
     void annualAverageIsTheMeanOfTheYearsDailyRates() {
         when(repository.findByBaseCurrencyAndQuoteCurrencyAndEffectiveDateAfterOrderByEffectiveDateAsc(any(), any(), any()))
                 .thenReturn(List.of());

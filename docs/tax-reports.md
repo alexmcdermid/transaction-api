@@ -352,9 +352,16 @@ excluded; unassigned trades count as taxable). It is an aid for an accountant, n
   proceeds - average cost of the shares sold - fees. Same-day buys are processed before sales.
 - **Superficial loss.** Each losing share sale is checked against shares of the symbol bought from 30
   days before to 30 days after it, and held at the end of day 30, in any account including tax-free
-  ones. Denied = `loss * min(sold, bought, held) / sold`. The part matching shares held in taxable
-  accounts is added to the pool's cost (when the pool is empty, at the repurchase); the part matching
-  tax-free accounts is lost. Allowable gain or loss = gain or loss + denied.
+  ones. Denied = `loss * min(sold, bought, held) / sold`. The denial follows the substitute shares:
+  those bought in the window (other than the sold trade) and still held after it, split by quantity.
+  A taxable substitute bought by the sale date is already in the pool, so its part is added to the
+  pool's cost at the sale; one bought later gets its part when it is bought, so shares sold in between
+  aren't affected; a tax-free substitute's part is lost. When the only substitutes are shares held from
+  before the window, their account split decides. Allowable gain or loss = gain or loss + denied.
+- **What gets converted.** Only what the period needs: its dispositions, and the pooled share history
+  behind them. An unrelated trade in another year needs no rate. The rates sheet lists exactly the rates
+  applied. A finished year's average rate (for margin interest) needs rates from its first week through
+  its last; otherwise the export answers `422`.
 - **Short sales** are each their own disposition when covered: proceeds at the short sale's date,
   cost at the cover's date. They are not checked for superficial losses.
 - **Options** are each their own disposition when closed. A written option is recognized net at close
@@ -378,9 +385,8 @@ excluded; unassigned trades count as taxable). It is an aid for an accountant, n
   *taxable gain*.
 - Keep this disclosure next to exports:
   > Exports summarize trades recorded in tradelog. They are not official tax slips, tax filings,
-  > or tax advice. Amounts are in each trade's recorded currency, with no exchange-rate conversion.
-
-  The CRA view's notes add that its figures are in CAD.
+  > or tax advice. The tracker's figures are in each trade's recorded currency; the CRA view is in
+  > Canadian dollars at Bank of Canada daily rates.
 
 ## Known limitations
 
@@ -389,8 +395,9 @@ excluded; unassigned trades count as taxable). It is an aid for an accountant, n
   recorded at all, so they are missing from pooled cost and from superficial-loss holdings.
 - **Fees** are recorded once per round trip and applied at the close, not split between purchase cost
   and sale outlays. Gains over a position's life are the same; a year boundary can shift them.
-- **Assignments are inferred** from same-day share trades at the strike, in the same account.
-  Exercises of bought options aren't inferred.
+- **Assignments are inferred** from same-day share trades at the strike, in the same account and
+  currency, each share trade settling at most its own quantity (100 shares per contract). Exercises of
+  bought options aren't inferred.
 - **Capital vs business income.** The CRA view assumes trades are on capital account. Frequent trading
   can make gains business income instead, which changes how they're reported.
 - **Affiliated persons.** Superficial losses only look at the caller's own accounts, not a spouse's or

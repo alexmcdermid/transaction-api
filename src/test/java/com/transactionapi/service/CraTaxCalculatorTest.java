@@ -238,8 +238,9 @@ class CraTaxCalculatorTest {
                 .heldBetween(day(2024, 12, 22), day(2025, 1, 11)).build();
         NavigableMap<LocalDate, BigDecimal> rates = new TreeMap<>();
         rates.put(day(2024, 12, 20), new BigDecimal("1.4000"));
+        rates.put(day(2025, 1, 2), new BigDecimal("1.3000"));
         rates.put(day(2025, 1, 10), new BigDecimal("1.3000"));
-        rates.put(day(2025, 6, 2), new BigDecimal("1.4000"));
+        rates.put(day(2025, 12, 31), new BigDecimal("1.4000"));
 
         CraTaxReport report = CraTaxCalculator.compute(
                 2025, List.of(marginTrade), accounts, OptionOutcomes.infer(List.of(marginTrade)), new UsdCadRates.RateTable(rates));
@@ -247,10 +248,10 @@ class CraTaxCalculatorTest {
         assertThat(report.marginInterest()).singleElement().satisfies(row -> {
             assertThat(row.year()).isEqualTo(2025);
             assertThat(row.interest()).isEqualByComparingTo("10.00");
-            assertThat(row.cadPerUnit()).isEqualByComparingTo("1.3500");
-            assertThat(row.interestCad()).isEqualByComparingTo("13.50");
+            assertThat(row.cadPerUnit()).isEqualByComparingTo("1.3333");
+            assertThat(row.interestCad()).isEqualByComparingTo("13.33");
         });
-        assertThat(report.yearTotals().getFirst().marginInterestCad()).isEqualByComparingTo("13.50");
+        assertThat(report.yearTotals().getFirst().marginInterestCad()).isEqualByComparingTo("13.33");
     }
 
     @Test
@@ -285,6 +286,136 @@ class CraTaxCalculatorTest {
             assertThat(cover.costCad()).isEqualByComparingTo("2900.00");
             assertThat(cover.gainLossCad()).isEqualByComparingTo("98.00");
         });
+    }
+
+    @Test
+    void aDenialForALaterRepurchaseWaitsForItInsteadOfRaisingTheCostOfSharesSoldBefore() {
+        // 200 long-held shares at 10; 100 sold at 8 on Dec 10, 100 at 15 on Dec 11; 100 bought back in January.
+        Trade lossSale = cad("AAPL").account(margin).quantity("100").prices("10.00", "8.00")
+                .heldBetween(day(2024, 6, 3), day(2025, 12, 10)).build();
+        Trade gainSale = cad("AAPL").account(margin).quantity("100").prices("10.00", "15.00")
+                .heldBetween(day(2024, 6, 3), day(2025, 12, 11)).build();
+        Trade january = cad("AAPL").account(margin).quantity("100").prices("9.00", "9.50")
+                .heldBetween(day(2026, 1, 5), day(2026, 3, 31)).build();
+
+        CraTaxReport year = compute(2025, lossSale, gainSale, january);
+        CraTaxReport allYears = compute(null, lossSale, gainSale, january);
+
+        assertThat(year.dispositions())
+                .extracting(d -> d.gainLossCad().toPlainString(), d -> d.superficialLossDeniedCad().toPlainString())
+                .containsExactly(tuple("-200.00", "200.00"), tuple("500.00", "0.00"));
+        assertThat(year.superficialLosses().getFirst().addedTo())
+                .isEqualTo("Added 200.00 to the cost of the AAPL shares bought 2026-01-05");
+        // The January shares cost 900 + 200 denied, so selling them at 950 loses 150.
+        assertThat(allYears.dispositions()).last()
+                .satisfies(sale -> assertThat(sale.gainLossCad()).isEqualByComparingTo("-150.00"));
+    }
+
+    @Test
+    void aTaxFreeReplacementTakesTheWholeDenialEvenWithOldTaxableSharesHeld() {
+        Trade stillHeld = cad("SHOP").account(margin).quantity("100").prices("10.00", "12.00")
+                .heldBetween(day(2024, 6, 3), day(2025, 9, 30)).build();
+        Trade loss = cad("SHOP").account(margin).quantity("100").prices("10.00", "8.00")
+                .heldBetween(day(2024, 6, 3), day(2025, 3, 3)).build();
+        Trade tfsaReplacement = cad("SHOP").account(tfsa).quantity("100").prices("8.00", "9.00")
+                .heldBetween(day(2025, 3, 10), day(2025, 9, 30)).build();
+
+        CraTaxReport report = compute(2025, stillHeld, loss, tfsaReplacement);
+
+        assertThat(report.superficialLosses().getFirst()).satisfies(check -> {
+            assertThat(check.deniedCad()).isEqualByComparingTo("200.00");
+            assertThat(check.addedTo()).isEqualTo("Lost: the substitute shares are in a tax-free account");
+        });
+        // Nothing was added to the taxable pool, so the held shares keep their 1000 cost.
+        assertThat(report.dispositions()).last()
+                .satisfies(sale -> assertThat(sale.costCad()).isEqualByComparingTo("1000.00"));
+    }
+
+    @Test
+    void sharesBoughtBeforeTheLossInTheWindowTakeTheDenialAtTheSale() {
+        Trade loss = cad("SHOP").account(margin).quantity("100").prices("10.00", "8.00")
+                .heldBetween(day(2024, 6, 3), day(2025, 3, 20)).build();
+        Trade boughtFirst = cad("SHOP").account(margin).quantity("100").prices("9.00", "9.50")
+                .heldBetween(day(2025, 3, 3), day(2025, 9, 30)).build();
+
+        CraTaxReport report = compute(2025, loss, boughtFirst);
+
+        // Pooled cost at the sale is (1000 + 900) / 200 = 9.50 a share, so the loss is 150; the pool then
+        // holds the March shares at 950 + 150 denied.
+        assertThat(report.superficialLosses().getFirst().addedTo())
+                .isEqualTo("Added 150.00 to the cost of the SHOP shares held 2025-03-20");
+        assertThat(report.dispositions()).last()
+                .satisfies(sale -> assertThat(sale.costCad()).isEqualByComparingTo("1100.00"));
+    }
+
+    @Test
+    void anOldTradeWithoutARateDoesNotBreakAnotherYear() {
+        Trade usdOption2015 = trade("AAPL").account(margin).option(OptionType.CALL, "100", day(2015, 6, 19))
+                .direction(TradeDirection.SHORT).quantity("1").prices("2.00", "0").heldBetween(day(2015, 5, 1), day(2015, 6, 19))
+                .build();
+        Trade usdShort2015 = trade("QQQ").account(margin).direction(TradeDirection.SHORT).quantity("1")
+                .prices("100.00", "90.00").heldBetween(day(2015, 5, 1), day(2015, 5, 8)).build();
+        Trade cad2025 = cad("SHOP").account(margin).quantity("10").prices("10.00", "12.00")
+                .heldBetween(day(2025, 3, 3), day(2025, 3, 10)).build();
+
+        CraTaxReport report = compute(2025, usdOption2015, usdShort2015, cad2025);
+
+        assertThat(report.dispositions()).singleElement()
+                .satisfies(sale -> assertThat(sale.tradeId()).isEqualTo(cad2025.getId()));
+    }
+
+    @Test
+    void aYearBeforeAnyUsdTradeHasNoRatesAndDoesNotFail() {
+        Trade cad2024 = cad("SHOP").account(margin).quantity("10").prices("10.00", "12.00")
+                .heldBetween(day(2024, 3, 4), day(2024, 3, 11)).build();
+        Trade usd2025 = trade("MSFT").account(margin).quantity("10").prices("100.00", "110.00")
+                .heldBetween(day(2025, 3, 3), day(2025, 3, 10)).build();
+
+        CraTaxReport year2024 = compute(2024, cad2024, usd2025);
+        CraTaxReport year2025 = compute(2025, cad2024, usd2025);
+
+        assertThat(year2024.ratesUsed()).isEmpty();
+        assertThat(year2025.ratesUsed()).containsOnlyKeys(day(2025, 3, 3), day(2025, 3, 10));
+    }
+
+    @Test
+    void aSingleLotMatchesItsCraDispositionToTheCent() {
+        Trade fractionalPrice = trade("XYZ").account(margin).quantity("1").prices("10.004", "10.006")
+                .heldBetween(day(2025, 3, 3), day(2025, 3, 10)).build();
+
+        CraTaxReport report = compute(2025, fractionalPrice);
+
+        assertThat(report.lotView().getFirst().costCad()).isEqualByComparingTo(report.dispositions().getFirst().costCad());
+        assertThat(report.yearTotals().getFirst().lotViewNetCad())
+                .isEqualByComparingTo(report.yearTotals().getFirst().netCapitalGainCad());
+    }
+
+    @Test
+    void eachSharePurchaseSettlesAtMostItsOwnQuantityOfAssignedPuts() {
+        LocalDate expiry = day(2025, 3, 21);
+        Trade firstPut = cad("AAPL").account(margin).option(OptionType.PUT, "50", expiry).direction(TradeDirection.SHORT)
+                .quantity("1").prices("1.50", "0").heldBetween(day(2025, 3, 3), expiry).build();
+        Trade secondPut = cad("AAPL").account(margin).option(OptionType.PUT, "50", expiry).direction(TradeDirection.SHORT)
+                .quantity("1").prices("1.00", "0").heldBetween(day(2025, 3, 4), expiry).build();
+        Trade hundredShares = cad("AAPL").account(margin).quantity("100").prices("50.00", "51.00")
+                .heldBetween(expiry, day(2025, 4, 30)).build();
+
+        OptionOutcomes outcomes = OptionOutcomes.infer(List.of(firstPut, secondPut, hundredShares));
+
+        assertThat(outcomes.of(firstPut).kind()).isEqualTo(OptionOutcomes.Kind.ASSIGNED);
+        assertThat(outcomes.of(secondPut).kind()).isEqualTo(OptionOutcomes.Kind.EXPIRED);
+    }
+
+    @Test
+    void assignmentNeedsTheSameCurrency() {
+        LocalDate expiry = day(2025, 2, 21);
+        Trade usdCall = trade("AAPL").account(margin).option(OptionType.CALL, "55", expiry).direction(TradeDirection.SHORT)
+                .quantity("1").prices("2.00", "0").heldBetween(day(2025, 1, 3), expiry).build();
+        Trade cadShares = cad("AAPL").account(margin).quantity("100").prices("50.00", "55.00")
+                .heldBetween(day(2025, 1, 2), expiry).build();
+
+        assertThat(OptionOutcomes.infer(List.of(usdCall, cadShares)).of(usdCall).kind())
+                .isEqualTo(OptionOutcomes.Kind.EXPIRED);
     }
 
     private CraTaxReport compute(Integer taxYear, Trade... trades) {
