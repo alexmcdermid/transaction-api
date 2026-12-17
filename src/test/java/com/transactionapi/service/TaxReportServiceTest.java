@@ -3,6 +3,7 @@ package com.transactionapi.service;
 import static com.transactionapi.service.ReportFixtures.account;
 import static com.transactionapi.service.ReportFixtures.trade;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 
 import com.transactionapi.constants.AssetType;
@@ -24,6 +25,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
+import org.springframework.web.server.ResponseStatusException;
 
 class TaxReportServiceTest {
 
@@ -379,14 +381,45 @@ class TaxReportServiceTest {
         Trade mixedRemainder = trade("NVDA").account(ibkr).heldBetween(opened, LocalDate.of(2025, 6, 20)).build();
         Trade mixedRebuy = trade("NVDA").account(apex).heldBetween(LocalDate.of(2025, 6, 18), LocalDate.of(2025, 6, 25)).build();
 
-        List<RepurchaseMatch> matches = TaxReportService.reviewRepurchases(
-                List.of(partialCloseLoss, rebuyLoss, mixedLoss),
-                List.of(partialCloseLoss, partialCloseRemainder, rebuyLoss, rebuy, mixedLoss, mixedRemainder, mixedRebuy),
-                reportAccounts
-        );
+        List<Trade> filtered = List.of(partialCloseLoss, rebuyLoss, mixedLoss);
+        List<Trade> candidates =
+                List.of(partialCloseLoss, partialCloseRemainder, rebuyLoss, rebuy, mixedLoss, mixedRemainder, mixedRebuy);
+
+        List<RepurchaseMatch> matches = TaxReportService.reviewRepurchases(filtered, candidates, reportAccounts);
 
         assertThat(matches).hasSize(4);
-        assertThat(TaxReportService.countRepurchaseFlags(matches)).isEqualTo(2);
+        assertThat(TaxReportService.countRepurchasePairs(filtered, candidates, reportAccounts)).isEqualTo(4);
+        assertThat(TaxReportService.countRepurchaseFlags(filtered, candidates, reportAccounts)).isEqualTo(2);
+    }
+
+    @Test
+    void repurchaseWindowIncludesExactlyThirtyDaysEitherSideInAnyCandidateOrder() {
+        Trade lossTrade = loss("AAPL").heldBetween(LocalDate.of(2025, 5, 1), LocalDate.of(2025, 6, 15)).build();
+        Trade thirtyOneBefore = trade("AAPL").heldBetween(LocalDate.of(2025, 5, 15), LocalDate.of(2025, 5, 16)).build();
+        Trade thirtyBefore = trade("AAPL").heldBetween(LocalDate.of(2025, 5, 16), LocalDate.of(2025, 5, 17)).build();
+        Trade thirtyAfter = trade("AAPL").heldBetween(LocalDate.of(2025, 7, 15), LocalDate.of(2025, 7, 16)).build();
+        Trade thirtyOneAfter = trade("AAPL").heldBetween(LocalDate.of(2025, 7, 16), LocalDate.of(2025, 7, 17)).build();
+        Trade otherSymbol = trade("MSFT").heldBetween(LocalDate.of(2025, 6, 15), LocalDate.of(2025, 6, 16)).build();
+        // Deliberately out of open-date order: candidates arrive unsorted from the database.
+        List<Trade> candidates = List.of(thirtyOneAfter, lossTrade, thirtyAfter, otherSymbol, thirtyBefore, thirtyOneBefore);
+
+        List<RepurchaseMatch> matches = TaxReportService.reviewRepurchases(List.of(lossTrade), candidates, reportAccounts);
+
+        assertThat(matches)
+                .extracting(match -> match.matchTrade().getId(), RepurchaseMatch::daysFromLoss)
+                .containsExactly(tuple(thirtyBefore.getId(), -30L), tuple(thirtyAfter.getId(), 30L));
+        assertThat(TaxReportService.countRepurchasePairs(List.of(lossTrade), candidates, reportAccounts)).isEqualTo(2);
+    }
+
+    @Test
+    void repurchaseReviewsOverTheRowLimitAreRefused() {
+        TaxReportService.requireRepurchaseReviewWithinLimit(TaxReportService.MAX_REPURCHASE_REVIEW_ROWS);
+
+        assertThatThrownBy(() -> TaxReportService.requireRepurchaseReviewWithinLimit(
+                TaxReportService.MAX_REPURCHASE_REVIEW_ROWS + 1L))
+                .isInstanceOf(ResponseStatusException.class)
+                .hasMessageContaining("422")
+                .hasMessageContaining("would list 100001 pairs, over the limit of 100000");
     }
 
     @Test
