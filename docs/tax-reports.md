@@ -1,8 +1,9 @@
 # Tax Reports
 
-Tax reports summarize a user's closed trades and export them as CSV files for an accountant. A
-report can cover one tax year or all years, and can be narrowed to some accounts, some symbols, or
-both.
+Tax reports summarize a user's closed trades, round them up per position, and export them as CSV
+files for an accountant or as a PDF report. A report can cover one tax year or all years, and can be
+narrowed to some accounts, some symbols, or both: for example one ticker in one year gives its average
+buy and sell prices, premium collected on short calls, and margin interest for that year.
 
 **Access:** admin-only for now (`app.security.admin-emails`), so admins can test the reports on their
 own trades before they are sold. Every endpoint calls `UserIdResolver.requireAdmin` and answers
@@ -91,6 +92,7 @@ Body: filters (optional). Response:
   "months":       [ SummaryRow ],
   "accounts":     [ SummaryRow ],
   "symbols":      [ SummaryRow ],
+  "positions":    [ PositionSummaryRow ],
   "assetTypes":   [ SummaryRow ],
   "taxTreatment": [ SummaryRow ],
   "marginInterestAccrued": [ { "currency": "USD", "tradeCount": 3, "marginInterest": 41.10 } ]
@@ -145,6 +147,45 @@ Metric definitions, applied identically to every group:
 - `repurchaseFlagCount`: distinct loss trades in the repurchase review with at least one match
   where `possible_same_position` is false.
 
+`PositionSummaryRow` rounds up the closed trades of one symbol, instrument (`STOCK`, `OPTION_CALL`,
+`OPTION_PUT`), direction and currency, such as AAPL short calls in USD. Rows sort by symbol, then
+instrument, then direction, then currency.
+
+```json
+{
+  "symbol": "AAPL",
+  "instrument": "OPTION_CALL",
+  "direction": "SHORT",
+  "currency": "USD",
+  "tradeCount": 9,
+  "winningTrades": 7,
+  "losingTrades": 2,
+  "quantity": 9,
+  "averageBuyPrice": 0.7278,
+  "averageSellPrice": 2.3500,
+  "totalBought": 655.00,
+  "totalSold": 2115.00,
+  "fees": 11.70,
+  "marginInterest": 0.00,
+  "netRealizedPnl": 1448.30,
+  "averageNetPnlPerTrade": 160.92,
+  "averageNetPnlPerUnit": 160.92,
+  "averageDaysHeld": 22.0
+}
+```
+
+- Buy and sell follow the direction: a long buys at entry and sells at exit; a short sells at entry and
+  buys back at exit. So `totalSold` on short options is the premium collected and `totalBought` the
+  cost of buying back.
+- `quantity`: shares, or option contracts, trailing zeros dropped.
+- `averageBuyPrice` / `averageSellPrice`: quantity-weighted, per share (the quoted price for
+  options), 4 decimals `HALF_UP`.
+- `totalBought` / `totalSold`: price * quantity * multiplier, 2 decimals.
+- `fees`, `marginInterest`, `netRealizedPnl`: as in `SummaryRow`.
+- `averageNetPnlPerTrade`: `netRealizedPnl / tradeCount`; `averageNetPnlPerUnit`:
+  `netRealizedPnl / quantity`, so per share or per option contract. Both 2 decimals `HALF_UP`.
+- `averageDaysHeld`: mean of open-to-close days, 1 decimal.
+
 `marginInterestAccrued` answers a different question: how much estimated margin interest accrued
 **during the tax year**, the carrying-charge figure an accountant asks for. It matches the dashboard's
 yearly margin stat:
@@ -164,15 +205,15 @@ yearly margin stat:
 { "reportType": "TRADE_LEDGER", "filters": { "taxYear": 2025 }, "includeNotes": false }
 ```
 
-- `reportType` is required: `TRADE_LEDGER`, `DISPOSITIONS`, `ANNUAL_SUMMARY`, or
-  `REPURCHASE_REVIEW`.
+- `reportType` is required: `TRADE_LEDGER`, `DISPOSITIONS`, `ANNUAL_SUMMARY`, `POSITION_SUMMARY`,
+  `REPURCHASE_REVIEW` (CSV), or `PDF_REPORT`.
 - `filters` is optional (shape above); none exports every year.
 - `includeNotes` only affects `TRADE_LEDGER`. It is a `Boolean`, so omitted or `null` means `false`.
   It is not a primitive because Jackson 3 fails on `null` primitives (`FAIL_ON_NULL_FOR_PRIMITIVES`
   is on by default).
-- Response `200`, `Content-Type: text/csv; charset=UTF-8`,
+- Response `200`, `Content-Type: text/csv;charset=UTF-8` (or `application/pdf` for `PDF_REPORT`),
   `Content-Disposition: attachment; filename="..."`, `X-Content-Type-Options: nosniff`,
-  `Cache-Control: no-store`. The body is CSV whatever the `Accept` header asks for.
+  `Cache-Control: no-store`. The body is the file whatever the `Accept` header asks for.
 - The frontend calls the API cross-origin, so CORS exposes `Content-Disposition`
   (`Access-Control-Expose-Headers`, set in both `SecurityConfig` and `CorsConfig`) for it to read the
   filename.
@@ -180,9 +221,9 @@ yearly margin stat:
 
 ### Filenames
 
-`tradelog-<year or all-years>-<slug>[-<filters>].csv`, so exports for different accounts or symbols
-don't overwrite each other in a downloads folder. Slugs: `trade-ledger`, `dispositions`,
-`annual-summary`, `repurchase-review`.
+`tradelog-<year or all-years>-<slug>[-<filters>].<csv|pdf>`, so exports for different accounts or
+symbols don't overwrite each other in a downloads folder. Slugs: `trade-ledger`, `dispositions`,
+`annual-summary`, `position-summary`, `repurchase-review`, and `report` (PDF).
 
 The filter suffix lists, in order: up to two selected account names (lower-case), `unassigned`, up to
 three symbols, then any asset type, currency and direction filters (lower-case). Names keep ASCII
@@ -260,6 +301,17 @@ margin_interest,net_realized_pnl
 (or `Margin interest accrued, all years`), and fill only `currency`, `trade_count` and
 `margin_interest`.
 
+### `POSITION_SUMMARY`: the position round-ups
+
+```text
+symbol,instrument,direction,currency,trade_count,winning_trades,losing_trades,quantity,
+average_buy_price,average_sell_price,total_bought,total_sold,fees,margin_interest,net_realized_pnl,
+average_net_pnl_per_trade,average_net_pnl_per_unit,average_days_held
+```
+
+The JSON `positions` rows, in the same order. Prices and quantity drop trailing zeros; money has 2
+decimals.
+
 ### `REPURCHASE_REVIEW`: losses with a same-symbol position opened within 30 days
 
 The review list is meant for someone checking superficial loss (CRA) or wash sale (IRS) exposure.
@@ -282,6 +334,15 @@ days_from_loss,possible_same_position
   unassigned), and direction as the loss trade. This usually means one position closed in parts.
 - One row per (loss, match) pair, sorted by loss `closed_at`, loss id, match `opened_at`, match id.
   Losses without matches are omitted.
+
+### `PDF_REPORT`: the summary as a printable report
+
+A landscape Letter PDF (OpenPDF) with the same numbers as the JSON summary: what the report covers
+(year, accounts, symbols, other filters), trade count and close-date range, the disclosure, totals per
+currency, margin interest accrued, the position round-ups, by year (all years) or by month (one year),
+by account, taxable vs tax-free, and the repurchase review count. Tables repeat their header row on
+each page. Text uses the built-in Helvetica (Windows-1252), so characters outside it, such as CJK
+account names, do not render.
 
 ## Copy guardrails (UI and docs)
 

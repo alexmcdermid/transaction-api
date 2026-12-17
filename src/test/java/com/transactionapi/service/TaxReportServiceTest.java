@@ -9,7 +9,9 @@ import com.transactionapi.constants.AssetType;
 import com.transactionapi.constants.Currency;
 import com.transactionapi.constants.OptionType;
 import com.transactionapi.constants.TaxReportExportType;
+import com.transactionapi.constants.TaxReportInstrument;
 import com.transactionapi.constants.TradeDirection;
+import com.transactionapi.dto.PositionSummaryRow;
 import com.transactionapi.dto.SummaryRow;
 import com.transactionapi.dto.TaxReportFilters;
 import com.transactionapi.dto.TaxReportSummaryResponse;
@@ -507,6 +509,94 @@ class TaxReportServiceTest {
         assertThat(TaxReportService.exportFilename(TaxReportExportType.DISPOSITIONS,
                 filters(2025, List.of(longName.getId(), otherLongName.getId()), false, List.of("ABCDEFGHIJKL")), accounts))
                 .isEqualTo("tradelog-2025-dispositions-filtered.csv");
+    }
+
+    @Test
+    void pdfReportFilenamesEndInPdf() {
+        assertThat(TaxReportService.exportFilename(TaxReportExportType.PDF_REPORT,
+                filters(2025, List.of(), false, List.of("AAPL")), reportAccounts))
+                .isEqualTo("tradelog-2025-report-AAPL.pdf");
+        assertThat(TaxReportService.exportFilename(TaxReportExportType.POSITION_SUMMARY,
+                filters(null, List.of(), false, List.of()), reportAccounts))
+                .isEqualTo("tradelog-all-years-position-summary.csv");
+    }
+
+    @Test
+    void positionsRoundUpEachSymbolInstrumentDirectionAndCurrency() {
+        LocalDate expiry = LocalDate.of(2025, 6, 20);
+        List<Trade> trades = List.of(
+                trade("MSFT").quantity("5").prices("400.00", "410.00").build(),
+                trade("AAPL").quantity("10").prices("100.00", "110.00").fees("1.00")
+                        .heldBetween(LocalDate.of(2025, 3, 1), LocalDate.of(2025, 3, 11)).build(),
+                trade("AAPL").quantity("30").prices("90.00", "95.00").fees("2.00")
+                        .heldBetween(LocalDate.of(2025, 4, 1), LocalDate.of(2025, 4, 21)).build(),
+                trade("AAPL").option(OptionType.CALL, "150", expiry).direction(TradeDirection.SHORT)
+                        .quantity("2").prices("3.10", "1.10").build(),
+                trade("AAPL").option(OptionType.CALL, "160", expiry).direction(TradeDirection.SHORT)
+                        .quantity("1").prices("2.00", "2.50").build(),
+                trade("AAPL").currency(Currency.CAD).quantity("1").prices("10.00", "9.00").build()
+        );
+
+        List<PositionSummaryRow> positions = TaxReportService.summarizePositions(trades);
+
+        assertThat(positions)
+                .extracting(PositionSummaryRow::symbol, PositionSummaryRow::instrument, PositionSummaryRow::direction,
+                        PositionSummaryRow::currency)
+                .containsExactly(
+                        tuple("AAPL", TaxReportInstrument.STOCK, TradeDirection.LONG, Currency.CAD),
+                        tuple("AAPL", TaxReportInstrument.STOCK, TradeDirection.LONG, Currency.USD),
+                        tuple("AAPL", TaxReportInstrument.OPTION_CALL, TradeDirection.SHORT, Currency.USD),
+                        tuple("MSFT", TaxReportInstrument.STOCK, TradeDirection.LONG, Currency.USD)
+                );
+        PositionSummaryRow longStock = positions.get(1);
+        assertThat(longStock.tradeCount()).isEqualTo(2);
+        assertThat(longStock.winningTrades()).isEqualTo(2);
+        assertThat(longStock.quantity().toPlainString()).isEqualTo("40");
+        assertThat(longStock.averageBuyPrice()).isEqualByComparingTo("92.50");
+        assertThat(longStock.averageSellPrice()).isEqualByComparingTo("98.75");
+        assertThat(longStock.totalBought().toPlainString()).isEqualTo("3700.00");
+        assertThat(longStock.totalSold().toPlainString()).isEqualTo("3950.00");
+        assertThat(longStock.fees().toPlainString()).isEqualTo("3.00");
+        assertThat(longStock.netRealizedPnl().toPlainString()).isEqualTo("247.00");
+        assertThat(longStock.averageNetPnlPerTrade().toPlainString()).isEqualTo("123.50");
+        assertThat(longStock.averageNetPnlPerUnit().toPlainString()).isEqualTo("6.18");
+        assertThat(longStock.averageDaysHeld().toPlainString()).isEqualTo("15.0");
+
+        PositionSummaryRow shortCalls = positions.get(2);
+        assertThat(shortCalls.tradeCount()).isEqualTo(2);
+        assertThat(shortCalls.winningTrades()).isEqualTo(1);
+        assertThat(shortCalls.losingTrades()).isEqualTo(1);
+        assertThat(shortCalls.quantity().toPlainString()).isEqualTo("3");
+        assertThat(shortCalls.averageSellPrice().toPlainString()).isEqualTo("2.7333");
+        assertThat(shortCalls.averageBuyPrice().toPlainString()).isEqualTo("1.5667");
+        // Premium collected and the cost of buying back, per 100-share contract.
+        assertThat(shortCalls.totalSold().toPlainString()).isEqualTo("820.00");
+        assertThat(shortCalls.totalBought().toPlainString()).isEqualTo("470.00");
+        assertThat(shortCalls.netRealizedPnl().toPlainString()).isEqualTo("350.00");
+        assertThat(shortCalls.averageNetPnlPerTrade().toPlainString()).isEqualTo("175.00");
+        assertThat(shortCalls.averageNetPnlPerUnit().toPlainString()).isEqualTo("116.67");
+        assertThat(shortCalls.averageDaysHeld().toPlainString()).isEqualTo("0.0");
+    }
+
+    @Test
+    void summaryCarriesThePositionsOfTheFilteredTrades() {
+        TaxReportSummaryResponse summary = summarize(List.of(trade("AAPL").build(), trade("AAPL").build()));
+
+        assertThat(summary.positions()).singleElement()
+                .satisfies(row -> assertThat(row.tradeCount()).isEqualTo(2));
+    }
+
+    @Test
+    void describeFiltersNamesTheYearAccountsSymbolsAndOtherFilters() {
+        SelectedFilters everything = SelectedFilters.of(null);
+        SelectedFilters narrowed = new SelectedFilters(2025, new java.util.LinkedHashSet<>(List.of(ibkr.getId())), true,
+                new java.util.LinkedHashSet<>(List.of("AAPL", "MSFT")), java.util.Set.of(AssetType.OPTION),
+                java.util.Set.of(Currency.CAD), java.util.Set.of(TradeDirection.SHORT));
+
+        assertThat(TaxReportService.describeFilters(everything, reportAccounts))
+                .isEqualTo("All years · All accounts · All symbols");
+        assertThat(TaxReportService.describeFilters(narrowed, reportAccounts))
+                .isEqualTo("2025 · IBKR, Unassigned · AAPL, MSFT · Options, CAD, Short");
     }
 
     private String filename(SelectedFilters filters) {

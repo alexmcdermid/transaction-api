@@ -448,6 +448,65 @@ class TaxReportCsvWriterTest {
     }
 
     @Test
+    void positionSummaryWritesOneRoundUpRowPerPosition() {
+        LocalDate expiry = LocalDate.of(2025, 6, 20);
+        List<Trade> trades = List.of(
+                trade("-X").quantity("10").prices("100.00", "110.00").fees("1.00")
+                        .heldBetween(LocalDate.of(2025, 3, 1), LocalDate.of(2025, 3, 11)).build(),
+                trade("AAPL").option(OptionType.CALL, "150", expiry).direction(TradeDirection.SHORT)
+                        .quantity("2").prices("3.10", "1.10").build()
+        );
+
+        String csv = writer.positionSummary(TaxReportService.summarizePositions(trades));
+
+        assertThat(csv).startsWith("symbol,instrument,direction,currency,trade_count,winning_trades,losing_trades,"
+                + "quantity,average_buy_price,average_sell_price,total_bought,total_sold,fees,margin_interest,"
+                + "net_realized_pnl,average_net_pnl_per_trade,average_net_pnl_per_unit,average_days_held\r\n");
+        assertThat(parse(csv)).extracting(CSVRecord::toMap).containsExactly(
+                Map.ofEntries(
+                        Map.entry("symbol", "'-X"),
+                        Map.entry("instrument", "STOCK"),
+                        Map.entry("direction", "LONG"),
+                        Map.entry("currency", "USD"),
+                        Map.entry("trade_count", "1"),
+                        Map.entry("winning_trades", "1"),
+                        Map.entry("losing_trades", "0"),
+                        Map.entry("quantity", "10"),
+                        Map.entry("average_buy_price", "100"),
+                        Map.entry("average_sell_price", "110"),
+                        Map.entry("total_bought", "1000.00"),
+                        Map.entry("total_sold", "1100.00"),
+                        Map.entry("fees", "1.00"),
+                        Map.entry("margin_interest", "0.00"),
+                        Map.entry("net_realized_pnl", "99.00"),
+                        Map.entry("average_net_pnl_per_trade", "99.00"),
+                        Map.entry("average_net_pnl_per_unit", "9.90"),
+                        Map.entry("average_days_held", "10.0")
+                ),
+                Map.ofEntries(
+                        Map.entry("symbol", "AAPL"),
+                        Map.entry("instrument", "OPTION_CALL"),
+                        Map.entry("direction", "SHORT"),
+                        Map.entry("currency", "USD"),
+                        Map.entry("trade_count", "1"),
+                        Map.entry("winning_trades", "1"),
+                        Map.entry("losing_trades", "0"),
+                        Map.entry("quantity", "2"),
+                        Map.entry("average_buy_price", "1.1"),
+                        Map.entry("average_sell_price", "3.1"),
+                        Map.entry("total_bought", "220.00"),
+                        Map.entry("total_sold", "620.00"),
+                        Map.entry("fees", "0.00"),
+                        Map.entry("margin_interest", "0.00"),
+                        Map.entry("net_realized_pnl", "400.00"),
+                        Map.entry("average_net_pnl_per_trade", "400.00"),
+                        Map.entry("average_net_pnl_per_unit", "200.00"),
+                        Map.entry("average_days_held", "0.0")
+                )
+        );
+    }
+
+    @Test
     void repurchaseReviewWritesOneRowPerLossAndMatchPair() {
         Trade loss = trade("AAPL").account(ibkr).heldBetween(LocalDate.of(2025, 6, 1), LocalDate.of(2025, 6, 15))
                 .realizedPnl("-25.00").build();

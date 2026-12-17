@@ -2,6 +2,7 @@ package com.transactionapi.service;
 
 import com.transactionapi.constants.AssetType;
 import com.transactionapi.constants.TradeDirection;
+import com.transactionapi.dto.PositionSummaryRow;
 import com.transactionapi.dto.SummaryRow;
 import com.transactionapi.dto.TaxReportSummaryResponse;
 import com.transactionapi.dto.TaxReportSummaryResponse.MarginInterestAccrued;
@@ -39,6 +40,12 @@ public class TaxReportCsvWriter {
     private static final List<String> ANNUAL_SUMMARY_HEADER = List.of(
             "section", "key", "label", "currency", "tax_free", "trade_count", "winning_trades", "losing_trades",
             "gains", "losses", "fees", "margin_interest", "net_realized_pnl"
+    );
+    private static final List<String> POSITION_SUMMARY_HEADER = List.of(
+            "symbol", "instrument", "direction", "currency", "trade_count", "winning_trades", "losing_trades",
+            "quantity", "average_buy_price", "average_sell_price", "total_bought", "total_sold", "fees",
+            "margin_interest", "net_realized_pnl", "average_net_pnl_per_trade", "average_net_pnl_per_unit",
+            "average_days_held"
     );
     private static final List<String> REPURCHASE_REVIEW_HEADER = List.of(
             "loss_trade_id", "symbol", "loss_closed_on", "loss_currency", "loss_amount", "loss_account_name",
@@ -124,6 +131,33 @@ public class TaxReportCsvWriter {
                 .flatMap(List::stream)
                 .toList();
         return write(ANNUAL_SUMMARY_HEADER, records);
+    }
+
+    /** One round-up row per symbol, instrument, direction and currency, in summary order. */
+    String positionSummary(List<PositionSummaryRow> positions) {
+        List<List<String>> records = positions.stream()
+                .map(row -> List.of(
+                        text(row.symbol()),
+                        row.instrument().name(),
+                        row.direction().name(),
+                        row.currency().name(),
+                        String.valueOf(row.tradeCount()),
+                        String.valueOf(row.winningTrades()),
+                        String.valueOf(row.losingTrades()),
+                        plain(row.quantity()),
+                        plain(row.averageBuyPrice()),
+                        plain(row.averageSellPrice()),
+                        money(row.totalBought()),
+                        money(row.totalSold()),
+                        money(row.fees()),
+                        money(row.marginInterest()),
+                        money(row.netRealizedPnl()),
+                        money(row.averageNetPnlPerTrade()),
+                        money(row.averageNetPnlPerUnit()),
+                        row.averageDaysHeld().toPlainString()
+                ))
+                .toList();
+        return write(POSITION_SUMMARY_HEADER, records);
     }
 
     String repurchaseReview(List<RepurchaseMatch> matches, ReportAccounts accounts) {

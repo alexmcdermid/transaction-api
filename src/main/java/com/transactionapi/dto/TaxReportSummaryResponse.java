@@ -6,7 +6,8 @@ import java.time.LocalDate;
 import java.util.List;
 
 /**
- * Summary of the filtered closed trades. {@code taxYear} echoes the filter and is null for all years.
+ * Summary of the filtered closed trades. {@code positions} rounds them up per symbol, instrument,
+ * direction and currency. {@code taxYear} echoes the filter and is null for all years.
  * {@code marginInterestAccrued} instead covers every filtered margin trade held during that year, whenever
  * it closed, counting only the days inside the year; for all years it is each trade's whole holding.
  */
@@ -21,6 +22,7 @@ public record TaxReportSummaryResponse(
         List<SummaryRow> months,
         List<SummaryRow> accounts,
         List<SummaryRow> symbols,
+        List<PositionSummaryRow> positions,
         List<SummaryRow> assetTypes,
         List<SummaryRow> taxTreatment,
         List<MarginInterestAccrued> marginInterestAccrued

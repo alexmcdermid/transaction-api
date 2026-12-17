@@ -3,7 +3,9 @@ package com.transactionapi.service;
 import com.transactionapi.constants.AssetType;
 import com.transactionapi.constants.Currency;
 import com.transactionapi.constants.TaxReportExportType;
+import com.transactionapi.constants.TaxReportInstrument;
 import com.transactionapi.constants.TradeDirection;
+import com.transactionapi.dto.PositionSummaryRow;
 import com.transactionapi.dto.SummaryRow;
 import com.transactionapi.dto.TaxReportExportRequest;
 import com.transactionapi.dto.TaxReportFilters;
@@ -81,8 +83,13 @@ public class TaxReportService {
             Comparator.comparing(SummaryRow::netRealizedPnl, Comparator.reverseOrder())
                     .thenComparing(SummaryRow::key)
                     .thenComparing(BY_CURRENCY);
-    private static final Comparator<SummaryRow> ASSET_CLASS_ORDER =
-            Comparator.comparing((SummaryRow row) -> SummaryAssetClass.valueOf(row.key())).thenComparing(BY_CURRENCY);
+    private static final Comparator<SummaryRow> INSTRUMENT_ORDER =
+            Comparator.comparing((SummaryRow row) -> TaxReportInstrument.valueOf(row.key())).thenComparing(BY_CURRENCY);
+    private static final Comparator<PositionSummaryRow> POSITION_ORDER =
+            Comparator.comparing(PositionSummaryRow::symbol)
+                    .thenComparing(PositionSummaryRow::instrument)
+                    .thenComparing(PositionSummaryRow::direction)
+                    .thenComparing(row -> row.currency().name());
     private static final Comparator<SummaryRow> TAX_TREATMENT_ORDER =
             Comparator.comparing((SummaryRow row) -> TaxTreatment.valueOf(row.key())).thenComparing(BY_CURRENCY);
 
@@ -96,19 +103,22 @@ public class TaxReportService {
     private final TradeRepository tradeRepository;
     private final AccountRepository accountRepository;
     private final TaxReportCsvWriter taxReportCsvWriter;
+    private final TaxReportPdfWriter taxReportPdfWriter;
 
     public TaxReportService(
             TradeRepository tradeRepository,
             AccountRepository accountRepository,
-            TaxReportCsvWriter taxReportCsvWriter
+            TaxReportCsvWriter taxReportCsvWriter,
+            TaxReportPdfWriter taxReportPdfWriter
     ) {
         this.tradeRepository = tradeRepository;
         this.accountRepository = accountRepository;
         this.taxReportCsvWriter = taxReportCsvWriter;
+        this.taxReportPdfWriter = taxReportPdfWriter;
     }
 
-    /** A CSV export and the attachment filename it downloads as. */
-    public record TaxReportExport(String filename, byte[] csv) {
+    /** An export file: the attachment filename it downloads as, and its bytes. */
+    public record TaxReportExport(String filename, byte[] content) {
     }
 
     public int currentTaxYear() {
@@ -144,23 +154,33 @@ public class TaxReportService {
         return summarize(loadReportData(authUserId, filters));
     }
 
-    /** UTF-8 CSV for the requested export; a valid empty result is the header row only. */
+    /**
+     * The requested export: UTF-8 CSV, where a valid empty result is the header row only, or the PDF
+     * report of the summary.
+     */
     public TaxReportExport export(String authUserId, TaxReportExportRequest request) {
         TaxReportData data = loadReportData(authUserId, request.filters());
-        String csv = switch (request.reportType()) {
-            case TRADE_LEDGER -> taxReportCsvWriter.tradeLedger(
+        byte[] content = switch (request.reportType()) {
+            case TRADE_LEDGER -> utf8(taxReportCsvWriter.tradeLedger(
                     data.trades(),
                     data.accounts(),
                     Boolean.TRUE.equals(request.includeNotes())
+            ));
+            case DISPOSITIONS -> utf8(taxReportCsvWriter.dispositions(data.trades(), data.accounts()));
+            case ANNUAL_SUMMARY -> utf8(taxReportCsvWriter.annualSummary(summarize(data)));
+            case POSITION_SUMMARY -> utf8(taxReportCsvWriter.positionSummary(summarize(data).positions()));
+            case REPURCHASE_REVIEW -> utf8(taxReportCsvWriter.repurchaseReview(loadRepurchaseReview(data), data.accounts()));
+            case PDF_REPORT -> taxReportPdfWriter.report(
+                    summarize(data),
+                    describeFilters(data.filters(), data.accounts()),
+                    LocalDate.now()
             );
-            case DISPOSITIONS -> taxReportCsvWriter.dispositions(data.trades(), data.accounts());
-            case ANNUAL_SUMMARY -> taxReportCsvWriter.annualSummary(summarize(data));
-            case REPURCHASE_REVIEW -> taxReportCsvWriter.repurchaseReview(loadRepurchaseReview(data), data.accounts());
         };
-        return new TaxReportExport(
-                exportFilename(request.reportType(), data.filters(), data.accounts()),
-                csv.getBytes(StandardCharsets.UTF_8)
-        );
+        return new TaxReportExport(exportFilename(request.reportType(), data.filters(), data.accounts()), content);
+    }
+
+    private static byte[] utf8(String csv) {
+        return csv.getBytes(StandardCharsets.UTF_8);
     }
 
     private void requireValidTaxYear(Integer taxYear) {
@@ -297,7 +317,8 @@ public class TaxReportService {
                 summarizeBy(trades, TaxReportService::monthGroup, CHRONOLOGICAL_ORDER),
                 summarizeBy(trades, trade -> accountGroup(trade, accounts), ACCOUNT_ORDER),
                 summarizeBy(trades, trade -> new SummaryGroup(trade.getSymbol(), trade.getSymbol(), null), SYMBOL_ORDER),
-                summarizeBy(trades, trade -> SummaryAssetClass.of(trade).group(), ASSET_CLASS_ORDER),
+                summarizePositions(trades),
+                summarizeBy(trades, TaxReportService::instrumentGroup, INSTRUMENT_ORDER),
                 summarizeBy(trades, trade -> TaxTreatment.of(trade, accounts).group(), TAX_TREATMENT_ORDER),
                 marginInterestAccrued(taxYear, marginTrades)
         );
@@ -381,7 +402,7 @@ public class TaxReportService {
     }
 
     /**
-     * {@code tradelog-<year or all-years>-<report>[-<filters>].csv}, so exports for different accounts or
+     * {@code tradelog-<year or all-years>-<report>[-<filters>].<csv|pdf>}, so exports for different accounts or
      * symbols don't collide in a downloads folder. The suffix names up to two accounts (lower-case),
      * {@code unassigned}, up to three symbols, then any asset type, currency and direction filters; longer
      * selections become counts, and a suffix that is still too long becomes {@code filtered}.
@@ -411,11 +432,12 @@ public class TaxReportService {
                 .forEach(value -> parts.add(value.name().toLowerCase(Locale.ROOT)));
 
         String base = "tradelog-" + (filters.taxYear() != null ? filters.taxYear() : "all-years") + "-" + reportType.slug();
+        String extension = "." + reportType.format().fileExtension();
         if (parts.isEmpty()) {
-            return base + ".csv";
+            return base + extension;
         }
         String suffix = String.join("-", parts);
-        return base + "-" + (suffix.length() > MAX_FILTER_SUFFIX_LENGTH_IN_FILENAME ? "filtered" : suffix) + ".csv";
+        return base + "-" + (suffix.length() > MAX_FILTER_SUFFIX_LENGTH_IN_FILENAME ? "filtered" : suffix) + extension;
     }
 
     /**
@@ -431,6 +453,53 @@ public class TaxReportService {
             part = part.substring(0, maxLength).replaceAll("-+$", "");
         }
         return part.isEmpty() ? fallback : part;
+    }
+
+    /** One round-up row per symbol, instrument, direction and currency. */
+    static List<PositionSummaryRow> summarizePositions(List<Trade> trades) {
+        Map<PositionKey, PositionAccumulator> accumulators = new HashMap<>();
+        for (Trade trade : trades) {
+            PositionKey key = new PositionKey(
+                    trade.getSymbol(),
+                    TaxReportInstrument.of(trade),
+                    trade.getDirection(),
+                    trade.getCurrency()
+            );
+            accumulators.computeIfAbsent(key, ignored -> new PositionAccumulator()).add(trade);
+        }
+        return accumulators.entrySet().stream()
+                .map(entry -> entry.getValue().toRow(entry.getKey()))
+                .sorted(POSITION_ORDER)
+                .toList();
+    }
+
+    /**
+     * "2025 · IBKR, Unassigned · AAPL, MSFT · Options, CAD", naming what a report covers. Empty filters
+     * read "All years", "All accounts" and "All symbols".
+     */
+    static String describeFilters(SelectedFilters filters, ReportAccounts accounts) {
+        List<String> parts = new ArrayList<>();
+        parts.add(filters.taxYear() != null ? filters.taxYear().toString() : "All years");
+        List<String> accountNames = new ArrayList<>();
+        filters.accountIds().forEach(accountId -> accountNames.add(accounts.name(accountId)));
+        if (filters.includeUnassigned()) {
+            accountNames.add(accounts.name(null));
+        }
+        parts.add(accountNames.isEmpty() ? "All accounts" : String.join(", ", accountNames));
+        parts.add(filters.symbols().isEmpty() ? "All symbols" : String.join(", ", filters.symbols()));
+        List<String> otherFilters = new ArrayList<>();
+        filters.assetTypes().forEach(assetType -> otherFilters.add(assetType == AssetType.STOCK ? "Stocks" : "Options"));
+        filters.currencies().forEach(currency -> otherFilters.add(currency.name()));
+        filters.directions().forEach(direction -> otherFilters.add(direction == TradeDirection.LONG ? "Long" : "Short"));
+        if (!otherFilters.isEmpty()) {
+            parts.add(String.join(", ", otherFilters));
+        }
+        return String.join(" · ", parts);
+    }
+
+    private static SummaryGroup instrumentGroup(Trade trade) {
+        TaxReportInstrument instrument = TaxReportInstrument.of(trade);
+        return new SummaryGroup(instrument.name(), instrument.pluralLabel(), null);
     }
 
     private static SummaryGroup yearGroup(Trade trade) {
@@ -472,6 +541,12 @@ public class TaxReportService {
 
     private static BigDecimal money(BigDecimal value) {
         return value.setScale(2, RoundingMode.HALF_UP);
+    }
+
+    /** 100.0000000000 -> 100 and 1.50 -> 1.5, never exponent notation such as 1E+2. */
+    private static BigDecimal withoutTrailingZeros(BigDecimal value) {
+        BigDecimal stripped = value.stripTrailingZeros();
+        return stripped.scale() < 0 ? stripped.setScale(0) : stripped;
     }
 
     /**
@@ -549,31 +624,7 @@ public class TaxReportService {
     private record GroupInCurrency(SummaryGroup group, Currency currency) {
     }
 
-    /** Asset type keys in summary order. */
-    private enum SummaryAssetClass {
-        STOCK("Stocks"),
-        OPTION_CALL("Calls"),
-        OPTION_PUT("Puts");
-
-        private final String label;
-
-        SummaryAssetClass(String label) {
-            this.label = label;
-        }
-
-        static SummaryAssetClass of(Trade trade) {
-            if (trade.getAssetType() == AssetType.STOCK) {
-                return STOCK;
-            }
-            return switch (trade.getOptionType()) {
-                case CALL -> OPTION_CALL;
-                case PUT -> OPTION_PUT;
-            };
-        }
-
-        SummaryGroup group() {
-            return new SummaryGroup(name(), label, null);
-        }
+    private record PositionKey(String symbol, TaxReportInstrument instrument, TradeDirection direction, Currency currency) {
     }
 
     /** Tax treatment keys in summary order. Unassigned trades count as taxable. */
@@ -635,6 +686,70 @@ public class TaxReportService {
                     money(fees),
                     money(marginInterest),
                     money(netRealizedPnl)
+            );
+        }
+    }
+
+    private static final class PositionAccumulator {
+        private int tradeCount;
+        private int winningTrades;
+        private int losingTrades;
+        private BigDecimal quantity = BigDecimal.ZERO;
+        private BigDecimal buyPriceTimesQuantity = BigDecimal.ZERO;
+        private BigDecimal sellPriceTimesQuantity = BigDecimal.ZERO;
+        private BigDecimal totalBought = BigDecimal.ZERO;
+        private BigDecimal totalSold = BigDecimal.ZERO;
+        private BigDecimal fees = BigDecimal.ZERO;
+        private BigDecimal marginInterest = BigDecimal.ZERO;
+        private BigDecimal netRealizedPnl = BigDecimal.ZERO;
+        private long daysHeld;
+
+        void add(Trade trade) {
+            boolean isShort = trade.getDirection() == TradeDirection.SHORT;
+            BigDecimal buyPrice = isShort ? trade.getExitPrice() : trade.getEntryPrice();
+            BigDecimal sellPrice = isShort ? trade.getEntryPrice() : trade.getExitPrice();
+            BigDecimal tradeQuantity = trade.getQuantity();
+            BigDecimal units = tradeQuantity.multiply(TradeCalculations.multiplier(trade.getAssetType()));
+            BigDecimal realizedPnl = trade.getRealizedPnl();
+
+            tradeCount++;
+            if (realizedPnl.signum() > 0) {
+                winningTrades++;
+            } else if (realizedPnl.signum() < 0) {
+                losingTrades++;
+            }
+            quantity = quantity.add(tradeQuantity);
+            buyPriceTimesQuantity = buyPriceTimesQuantity.add(buyPrice.multiply(tradeQuantity));
+            sellPriceTimesQuantity = sellPriceTimesQuantity.add(sellPrice.multiply(tradeQuantity));
+            totalBought = totalBought.add(buyPrice.multiply(units));
+            totalSold = totalSold.add(sellPrice.multiply(units));
+            fees = fees.add(trade.getFees());
+            marginInterest = marginInterest.add(TradeCalculations.marginInterest(trade));
+            netRealizedPnl = netRealizedPnl.add(realizedPnl);
+            daysHeld += Math.max(0, ChronoUnit.DAYS.between(trade.getOpenedAt(), trade.getClosedAt()));
+        }
+
+        PositionSummaryRow toRow(PositionKey key) {
+            BigDecimal trades = BigDecimal.valueOf(tradeCount);
+            return new PositionSummaryRow(
+                    key.symbol(),
+                    key.instrument(),
+                    key.direction(),
+                    key.currency(),
+                    tradeCount,
+                    winningTrades,
+                    losingTrades,
+                    withoutTrailingZeros(quantity),
+                    buyPriceTimesQuantity.divide(quantity, 4, RoundingMode.HALF_UP),
+                    sellPriceTimesQuantity.divide(quantity, 4, RoundingMode.HALF_UP),
+                    money(totalBought),
+                    money(totalSold),
+                    money(fees),
+                    money(marginInterest),
+                    money(netRealizedPnl),
+                    netRealizedPnl.divide(trades, 2, RoundingMode.HALF_UP),
+                    netRealizedPnl.divide(quantity, 2, RoundingMode.HALF_UP),
+                    BigDecimal.valueOf(daysHeld).divide(trades, 1, RoundingMode.HALF_UP)
             );
         }
     }

@@ -9,7 +9,6 @@ import com.transactionapi.security.UserIdResolver;
 import com.transactionapi.service.TaxReportService;
 import com.transactionapi.service.TaxReportService.TaxReportExport;
 import jakarta.validation.Valid;
-import java.nio.charset.StandardCharsets;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
@@ -27,8 +26,6 @@ import org.springframework.web.bind.annotation.RestController;
  */
 @RestController
 public class TaxReportsController {
-
-    private static final MediaType TEXT_CSV_UTF8 = new MediaType("text", "csv", StandardCharsets.UTF_8);
 
     private final TaxReportService taxReportService;
     private final UserIdResolver userIdResolver;
@@ -58,14 +55,14 @@ public class TaxReportsController {
     ) {
         TaxReportExport export = taxReportService.export(requireAdminUserId(authentication), request);
         return ResponseEntity.ok()
-                .contentType(TEXT_CSV_UTF8)
+                .contentType(MediaType.parseMediaType(request.reportType().format().contentType()))
                 .header(
                         HttpHeaders.CONTENT_DISPOSITION,
                         ContentDisposition.attachment().filename(export.filename()).build().toString()
                 )
                 .header("X-Content-Type-Options", "nosniff")
                 .cacheControl(CacheControl.noStore())
-                .body(export.csv());
+                .body(export.content());
     }
 
     private String requireAdminUserId(Authentication authentication) {

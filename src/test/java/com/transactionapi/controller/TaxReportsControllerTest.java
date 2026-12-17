@@ -162,6 +162,14 @@ class TaxReportsControllerTest {
                 .andExpect(jsonPath("$.accounts[0].key").value("UNASSIGNED"))
                 .andExpect(jsonPath("$.accounts[0].taxFree").value(false))
                 .andExpect(jsonPath("$.symbols[0].key").value("AAPL"))
+                .andExpect(jsonPath("$.positions.length()").value(2))
+                .andExpect(jsonPath("$.positions[0].symbol").value("AAPL"))
+                .andExpect(jsonPath("$.positions[0].instrument").value("STOCK"))
+                .andExpect(jsonPath("$.positions[0].direction").value("LONG"))
+                .andExpect(jsonPath("$.positions[0].quantity").value(10))
+                .andExpect(jsonPath("$.positions[0].averageBuyPrice").value(100.0))
+                .andExpect(jsonPath("$.positions[0].averageSellPrice").value(110.0))
+                .andExpect(jsonPath("$.positions[0].averageNetPnlPerUnit").value(10.0))
                 .andExpect(jsonPath("$.assetTypes[0].label").value("Stocks"))
                 .andExpect(jsonPath("$.taxTreatment[0].key").value("TAXABLE"))
                 .andExpect(jsonPath("$.marginInterestAccrued.length()").value(0));
@@ -244,26 +252,29 @@ class TaxReportsControllerTest {
     void exportsDownloadAsUncachedCsvAttachments(TaxReportExportType reportType) throws Exception {
         recordWin(ADMIN, "AAPL", null, LocalDate.of(TAX_YEAR, 4, 1));
 
-        String csv = postExport(ADMIN, "{\"reportType\":\"" + reportType.name() + "\",\"filters\":" + YEAR_FILTER + "}")
+        boolean pdf = reportType == TaxReportExportType.PDF_REPORT;
+        byte[] body = postExport(ADMIN, "{\"reportType\":\"" + reportType.name() + "\",\"filters\":" + YEAR_FILTER + "}")
                 .andExpect(status().isOk())
-                .andExpect(content().contentType("text/csv;charset=UTF-8"))
+                .andExpect(content().contentType(pdf ? "application/pdf" : "text/csv;charset=UTF-8"))
                 .andExpect(header().stringValues(
                         HttpHeaders.CONTENT_DISPOSITION,
-                        "attachment; filename=\"tradelog-2025-" + reportType.slug() + ".csv\""
+                        "attachment; filename=\"tradelog-2025-" + reportType.slug() + (pdf ? ".pdf" : ".csv") + "\""
                 ))
                 .andExpect(header().stringValues("X-Content-Type-Options", "nosniff"))
                 .andExpect(header().stringValues(HttpHeaders.CACHE_CONTROL, "no-store"))
                 .andReturn()
                 .getResponse()
-                .getContentAsString(StandardCharsets.UTF_8);
+                .getContentAsByteArray();
 
-        String expectedHeaderStart = switch (reportType) {
+        String expectedStart = switch (reportType) {
             case TRADE_LEDGER -> "trade_id,account_id,account_name,";
             case DISPOSITIONS -> "trade_id,description,symbol,";
             case ANNUAL_SUMMARY -> "section,key,label,";
+            case POSITION_SUMMARY -> "symbol,instrument,direction,";
             case REPURCHASE_REVIEW -> "loss_trade_id,symbol,loss_closed_on,";
+            case PDF_REPORT -> "%PDF-";
         };
-        assertThat(csv).startsWith(expectedHeaderStart);
+        assertThat(new String(body, StandardCharsets.UTF_8)).startsWith(expectedStart);
     }
 
     @Test
@@ -342,6 +353,12 @@ class TaxReportsControllerTest {
         assertExportFilename("{\"taxYear\":2025," + ibkrApple + "}", "tradelog-2025-trade-ledger-ibkr-margin-AAPL.csv");
         assertExportFilename("{" + ibkrApple + "}", "tradelog-all-years-trade-ledger-ibkr-margin-AAPL.csv");
         assertExportFilename("{}", "tradelog-all-years-trade-ledger.csv");
+        postExport(ADMIN, "{\"reportType\":\"PDF_REPORT\",\"filters\":{\"taxYear\":2025," + ibkrApple + "}}")
+                .andExpect(status().isOk())
+                .andExpect(header().string(
+                        HttpHeaders.CONTENT_DISPOSITION,
+                        "attachment; filename=\"tradelog-2025-report-ibkr-margin-AAPL.pdf\""
+                ));
     }
 
     @Test
