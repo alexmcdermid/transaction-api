@@ -108,17 +108,23 @@ public class TaxReportService {
     private final AccountRepository accountRepository;
     private final TaxReportCsvWriter taxReportCsvWriter;
     private final TaxReportPdfWriter taxReportPdfWriter;
+    private final TaxReportXlsxWriter taxReportXlsxWriter;
+    private final UsdCadRates usdCadRates;
 
     public TaxReportService(
             TradeRepository tradeRepository,
             AccountRepository accountRepository,
             TaxReportCsvWriter taxReportCsvWriter,
-            TaxReportPdfWriter taxReportPdfWriter
+            TaxReportPdfWriter taxReportPdfWriter,
+            TaxReportXlsxWriter taxReportXlsxWriter,
+            UsdCadRates usdCadRates
     ) {
         this.tradeRepository = tradeRepository;
         this.accountRepository = accountRepository;
         this.taxReportCsvWriter = taxReportCsvWriter;
         this.taxReportPdfWriter = taxReportPdfWriter;
+        this.taxReportXlsxWriter = taxReportXlsxWriter;
+        this.usdCadRates = usdCadRates;
     }
 
     /** An export file: the attachment filename it downloads as, and its bytes. */
@@ -165,17 +171,16 @@ public class TaxReportService {
     public TaxReportExport export(String authUserId, TaxReportExportRequest request) {
         TaxReportData data = loadReportData(authUserId, request.filters());
         byte[] content = switch (request.reportType()) {
+            case TRANSACTIONS -> utf8(taxReportCsvWriter.transactions(loadTransactions(data), data.accounts()));
             case TRADE_LEDGER -> utf8(taxReportCsvWriter.tradeLedger(
                     data.trades(),
                     data.accounts(),
                     Boolean.TRUE.equals(request.includeNotes())
             ));
-            case DISPOSITIONS -> utf8(taxReportCsvWriter.dispositions(data.trades(), data.accounts()));
-            case ANNUAL_SUMMARY -> utf8(taxReportCsvWriter.annualSummary(summarize(data)));
-            case POSITION_SUMMARY -> utf8(taxReportCsvWriter.positionSummary(summarizePositions(data.trades())));
-            case REPURCHASE_REVIEW -> utf8(taxReportCsvWriter.repurchaseReview(loadRepurchaseReview(data), data.accounts()));
+            case WORKBOOK -> workbook(data);
             case PDF_REPORT -> taxReportPdfWriter.report(
                     summarize(data),
+                    loadCraReport(data),
                     describeFilters(data.filters(), data.accounts()),
                     LocalDate.now()
             );
@@ -238,20 +243,75 @@ public class TaxReportService {
      * Every (loss, match) pair, refused with 422 past {@link #MAX_REPURCHASE_REVIEW_ROWS} rows. A dense
      * single-ticker history can pair every loss with hundreds of trades, and the export holds all rows.
      */
-    private List<RepurchaseMatch> loadRepurchaseReview(TaxReportData data) {
+    private byte[] workbook(TaxReportData data) {
         List<Trade> candidateTrades = loadRepurchaseCandidates(data);
-        requireRepurchaseReviewWithinLimit(countRepurchasePairs(data.trades(), candidateTrades, data.accounts()));
-        return reviewRepurchases(data.trades(), candidateTrades, data.accounts());
+        long pairCount = countRepurchasePairs(data.trades(), candidateTrades, data.accounts());
+        // A dense single-ticker history can pair every loss with hundreds of trades; past the limit the
+        // sheet says so instead of listing them.
+        List<RepurchaseMatch> repurchaseReview = pairCount > MAX_REPURCHASE_REVIEW_ROWS
+                ? null
+                : reviewRepurchases(data.trades(), candidateTrades, data.accounts());
+        return taxReportXlsxWriter.workbook(
+                summarize(data),
+                loadCraReport(data),
+                repurchaseReview,
+                pairCount,
+                data.accounts(),
+                describeFilters(data.filters(), data.accounts()),
+                LocalDate.now()
+        );
     }
 
-    static void requireRepurchaseReviewWithinLimit(long pairCount) {
-        if (pairCount > MAX_REPURCHASE_REVIEW_ROWS) {
-            throw new ResponseStatusException(
-                    HttpStatus.UNPROCESSABLE_ENTITY,
-                    "The repurchase review would list " + pairCount + " pairs, over the limit of "
-                            + MAX_REPURCHASE_REVIEW_ROWS + ". Narrow it by tax year, account or symbol."
-            );
+    /**
+     * Both sides of the filtered trades, keeping only rows dated in the tax year: a trade opened in December
+     * and closed in January has its opening row in one year and its closing row in the next.
+     */
+    private List<TaxTransaction> loadTransactions(TaxReportData data) {
+        SelectedFilters filters = data.filters();
+        Specification<Trade> trades = matchingFilters(data.authUserId(), filters);
+        if (filters.taxYear() != null) {
+            LocalDate yearStart = LocalDate.of(filters.taxYear(), 1, 1);
+            trades = trades.and(heldBetween(yearStart, yearStart.plusYears(1))
+                    .or(closedBetween(yearStart, yearStart.plusYears(1))));
         }
+        List<Trade> filteredTrades = tradeRepository.findAll(trades, LEDGER_ORDER);
+        Set<String> symbols = filteredTrades.stream().map(Trade::getSymbol).collect(Collectors.toSet());
+        // Assignments are read from share trades in any account or asset type, whatever the filters.
+        OptionOutcomes outcomes = OptionOutcomes.infer(tradesOfSymbols(data.authUserId(), symbols));
+        return TaxTransaction.of(filteredTrades, outcomes).stream()
+                .filter(transaction -> filters.taxYear() == null || transaction.date().getYear() == filters.taxYear())
+                .toList();
+    }
+
+    /**
+     * The CRA view needs every trade of the symbols in scope, in every account and year, so only the symbol
+     * filter narrows it: cost is pooled across accounts and superficial losses look past the year end.
+     */
+    private CraTaxReport loadCraReport(TaxReportData data) {
+        Set<String> symbols = data.filters().symbols();
+        List<Trade> trades = symbols.isEmpty()
+                ? tradeRepository.findAllForUser(data.authUserId())
+                : tradesOfSymbols(data.authUserId(), symbols);
+        return CraTaxCalculator.compute(
+                data.filters().taxYear(),
+                trades,
+                data.accounts(),
+                OptionOutcomes.infer(trades),
+                usdCadRates.load()
+        );
+    }
+
+    private List<Trade> tradesOfSymbols(String authUserId, Set<String> symbols) {
+        if (symbols.isEmpty()) {
+            return List.of();
+        }
+        return tradeRepository.findAll(
+                (root, query, criteriaBuilder) -> criteriaBuilder.and(
+                        criteriaBuilder.equal(root.get("userId"), authUserId),
+                        root.get("symbol").in(symbols)
+                ),
+                LEDGER_ORDER
+        );
     }
 
     /** Same-symbol trades that could match a filtered taxable loss, from every account, ignoring filters. */

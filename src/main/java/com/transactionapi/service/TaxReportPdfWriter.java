@@ -27,8 +27,8 @@ import org.openpdf.text.pdf.PdfWriter;
 import org.springframework.stereotype.Service;
 
 /**
- * The tax report as a landscape PDF: what it covers, totals, margin interest accrued, the position
- * round-ups, the year or month breakdown, accounts, and the repurchase review count. It shows the same
+ * The tax report as a landscape PDF: what it covers, totals, margin interest accrued, the CRA view by tax
+ * year in Canadian dollars, the position round-ups, the year or month breakdown, accounts, and the repurchase review count. It shows the same
  * numbers as the JSON summary. Text uses the built-in Helvetica (Windows-1252), so characters outside
  * it, such as CJK account names, do not render.
  */
@@ -48,7 +48,7 @@ public class TaxReportPdfWriter {
     private static final Color BORDER_COLOR = new Color(210, 214, 220);
 
     /** {@code generatedOn} is printed under the title. */
-    byte[] report(TaxReportSummaryResponse summary, String filterDescription, LocalDate generatedOn) {
+    byte[] report(TaxReportSummaryResponse summary, CraTaxReport cra, String filterDescription, LocalDate generatedOn) {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         Document document = new Document(PageSize.LETTER.rotate(), 36, 36, 36, 36);
         try {
@@ -63,6 +63,7 @@ public class TaxReportPdfWriter {
                 writeTotals(document, summary.totals());
             }
             writeMarginInterestAccrued(document, summary);
+            writeCraView(document, cra);
             if (summary.tradeCount() > 0) {
                 writePositions(document, summary.positions());
                 if (summary.taxYear() == null) {
@@ -145,6 +146,41 @@ public class TaxReportPdfWriter {
                         ? "Estimated from each trade's margin rate over its whole holding."
                         : "Estimated from each trade's margin rate for the days held in " + summary.taxYear()
                                 + ", including positions closed in another year.",
+                NOTE_FONT,
+                2
+        ));
+    }
+
+    private static void writeCraView(Document document, CraTaxReport cra) {
+        if (cra.yearTotals().isEmpty()) {
+            return;
+        }
+        document.add(heading("CRA view by tax year (CAD)"));
+        PdfPTable table = table(
+                new float[] {0.6f, 1.2f, 1.2f, 1, 1.1f, 1.1f, 1.2f, 1.3f, 1.2f, 1.1f, 1.1f},
+                "Year", "Proceeds", "Cost", "Outlays", "Gains", "Losses", "Superficial losses denied",
+                "Net capital gain (Schedule 3)", "Tracker lot view net", "Option premiums net", "Margin interest (estimate)"
+        );
+        for (CraTaxReport.YearTotal total : cra.yearTotals()) {
+            textCell(table, String.valueOf(total.year()));
+            numberCell(table, money(total.proceedsCad()));
+            numberCell(table, money(total.costCad()));
+            numberCell(table, money(total.outlaysCad()));
+            numberCell(table, money(total.gainsCad()));
+            numberCell(table, money(total.lossesCad()));
+            numberCell(table, money(total.superficialLossDeniedCad()));
+            numberCell(table, money(total.netCapitalGainCad()));
+            numberCell(table, money(total.lotViewNetCad()));
+            numberCell(table, money(total.optionPremiumNetCad()));
+            numberCell(table, money(total.marginInterestCad()));
+        }
+        document.add(table);
+        long deniedLosses = cra.superficialLosses().stream().filter(loss -> loss.deniedCad().signum() > 0).count();
+        document.add(paragraph(
+                TaxReportXlsxWriter.CRA_VIEW_NOTE + " " + deniedLosses
+                        + (deniedLosses == 1 ? " losing sale was" : " losing sales were")
+                        + " superficial. " + TaxReportXlsxWriter.PREMIUM_NOTE + " " + TaxReportXlsxWriter.MARGIN_NOTE
+                        + " The Excel workbook has every row behind these totals.",
                 NOTE_FONT,
                 2
         ));

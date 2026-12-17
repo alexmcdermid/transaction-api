@@ -3,7 +3,6 @@ package com.transactionapi.service;
 import static com.transactionapi.service.ReportFixtures.account;
 import static com.transactionapi.service.ReportFixtures.trade;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 
 import com.transactionapi.constants.AssetType;
@@ -25,7 +24,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
-import org.springframework.web.server.ResponseStatusException;
 
 class TaxReportServiceTest {
 
@@ -412,17 +410,6 @@ class TaxReportServiceTest {
     }
 
     @Test
-    void repurchaseReviewsOverTheRowLimitAreRefused() {
-        TaxReportService.requireRepurchaseReviewWithinLimit(TaxReportService.MAX_REPURCHASE_REVIEW_ROWS);
-
-        assertThatThrownBy(() -> TaxReportService.requireRepurchaseReviewWithinLimit(
-                TaxReportService.MAX_REPURCHASE_REVIEW_ROWS + 1L))
-                .isInstanceOf(ResponseStatusException.class)
-                .hasMessageContaining("422")
-                .hasMessageContaining("would list 100001 pairs, over the limit of 100000");
-    }
-
-    @Test
     void allYearsSummaryBreaksTradesOutByYearInOrder() {
         TaxReportSummaryResponse summary = TaxReportService.buildSummary(null, List.of(
                 trade("AAPL").closedOn(LocalDate.of(2024, 3, 5)).realizedPnl("10.00").build(),
@@ -536,22 +523,22 @@ class TaxReportServiceTest {
         Account otherLongName = account("Another very long account name here", false);
         ReportAccounts accounts = ReportAccounts.of(List.of(accented, symbolsOnly, longName, otherLongName));
 
-        assertThat(TaxReportService.exportFilename(TaxReportExportType.DISPOSITIONS,
+        assertThat(TaxReportService.exportFilename(TaxReportExportType.TRANSACTIONS,
                 filters(2025, List.of(accented.getId(), symbolsOnly.getId()), false, List.of()), accounts))
-                .isEqualTo("tradelog-2025-dispositions-epargne-account.csv");
-        assertThat(TaxReportService.exportFilename(TaxReportExportType.DISPOSITIONS,
+                .isEqualTo("tradelog-2025-transactions-epargne-account.csv");
+        assertThat(TaxReportService.exportFilename(TaxReportExportType.TRANSACTIONS,
                 filters(2025, List.of(longName.getId(), otherLongName.getId()), false, List.of("ABCDEFGHIJKL")), accounts))
-                .isEqualTo("tradelog-2025-dispositions-filtered.csv");
+                .isEqualTo("tradelog-2025-transactions-filtered.csv");
     }
 
     @Test
-    void pdfReportFilenamesEndInPdf() {
+    void computedReportFilenamesEndInTheirFormat() {
         assertThat(TaxReportService.exportFilename(TaxReportExportType.PDF_REPORT,
                 filters(2025, List.of(), false, List.of("AAPL")), reportAccounts))
                 .isEqualTo("tradelog-2025-report-AAPL.pdf");
-        assertThat(TaxReportService.exportFilename(TaxReportExportType.POSITION_SUMMARY,
+        assertThat(TaxReportService.exportFilename(TaxReportExportType.WORKBOOK,
                 filters(null, List.of(), false, List.of()), reportAccounts))
-                .isEqualTo("tradelog-all-years-position-summary.csv");
+                .isEqualTo("tradelog-all-years-workbook.xlsx");
     }
 
     @Test
