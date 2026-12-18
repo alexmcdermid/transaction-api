@@ -36,14 +36,15 @@ public interface TradeRepository extends JpaRepository<Trade, UUID>, JpaSpecific
 
     List<Trade> findByUserIdAndClosedAtBetweenOrderByClosedAtDesc(String userId, LocalDate start, LocalDate end);
 
+    /** Every trade that moves a period's P/L: closed during it, or still held on margin when it ends. */
     @Query("""
             select t from Trade t
             where t.userId = :userId
-              and t.marginRate > 0
-              and t.openedAt < :endExclusive
-              and t.closedAt > :startInclusive
+              and t.closedAt >= :startInclusive
+              and (t.closedAt < :endExclusive
+                   or (t.marginRate > 0 and t.openedAt < :endExclusive))
             """)
-    List<Trade> findMarginTradesHeldDuring(
+    List<Trade> findTradesClosedOrHeldOnMarginDuring(
             @Param("userId") String userId,
             @Param("startInclusive") LocalDate startInclusive,
             @Param("endExclusive") LocalDate endExclusive
@@ -82,22 +83,8 @@ public interface TradeRepository extends JpaRepository<Trade, UUID>, JpaSpecific
     @Query("select count(t) from Trade t where t.userId = :userId")
     int countByUserId(@Param("userId") String userId);
 
-    @Query("select count(t) from Trade t where t.userId = :userId and t.closedAt >= :startDate and t.closedAt < :endDate")
-    int countByUserIdAndDateRange(
-            @Param("userId") String userId,
-            @Param("startDate") LocalDate startDate,
-            @Param("endDate") LocalDate endDate
-    );
-
     @Query("select count(distinct t.closedAt) from Trade t where t.userId = :userId")
     int countTradedDaysByUserId(@Param("userId") String userId);
-
-    @Query("select count(distinct t.closedAt) from Trade t where t.userId = :userId and t.closedAt >= :startDate and t.closedAt < :endDate")
-    int countTradedDaysByUserIdAndDateRange(
-            @Param("userId") String userId,
-            @Param("startDate") LocalDate startDate,
-            @Param("endDate") LocalDate endDate
-    );
 
     @Query(value = """
         select max(closed_at)
@@ -119,46 +106,6 @@ public interface TradeRepository extends JpaRepository<Trade, UUID>, JpaSpecific
     BigDecimal sumPnlByUserId(@Param("userId") String userId, @Param("cadToUsd") BigDecimal cadToUsdRate);
 
     @Query(value = """
-        select sum(
-            case
-                when currency = 'CAD' then realized_pnl * CAST(:cadToUsd AS numeric)
-                else realized_pnl
-            end
-        )
-        from trades
-        where user_id = :userId
-          and closed_at >= :startDate
-          and closed_at < :endDate
-        """, nativeQuery = true)
-    BigDecimal sumPnlByUserIdAndDateRange(
-            @Param("userId") String userId,
-            @Param("cadToUsd") BigDecimal cadToUsdRate,
-            @Param("startDate") LocalDate startDate,
-            @Param("endDate") LocalDate endDate
-    );
-
-    @Query(value = """
-        select sum(
-            case
-                when t.currency = 'CAD' then t.realized_pnl * CAST(:cadToUsd AS numeric)
-                else t.realized_pnl
-            end
-        )
-        from trades t
-        left join accounts a on a.id = t.account_id
-        where t.user_id = :userId
-          and t.closed_at >= :startDate
-          and t.closed_at < :endDate
-          and (a.id is null or a.tax_free = false)
-        """, nativeQuery = true)
-    BigDecimal sumTaxablePnlByUserIdAndDateRange(
-            @Param("userId") String userId,
-            @Param("cadToUsd") BigDecimal cadToUsdRate,
-            @Param("startDate") LocalDate startDate,
-            @Param("endDate") LocalDate endDate
-    );
-
-    @Query(value = """
         select
             closed_at as period,
             sum(
@@ -175,53 +122,6 @@ public interface TradeRepository extends JpaRepository<Trade, UUID>, JpaSpecific
         limit 1
         """, nativeQuery = true)
     DailyAggregateProjection findBestDayByUserId(@Param("userId") String userId, @Param("cadToUsd") BigDecimal cadToUsdRate);
-
-    @Query(value = """
-        select
-            closed_at as period,
-            sum(
-                case
-                    when currency = 'CAD' then realized_pnl * CAST(:cadToUsd AS numeric)
-                    else realized_pnl
-                end
-            ) as pnl,
-            count(*) as trades
-        from trades
-        where user_id = :userId
-          and closed_at = :day
-        group by closed_at
-        limit 1
-        """, nativeQuery = true)
-    DailyAggregateProjection findDayByUserIdAndDate(
-            @Param("userId") String userId,
-            @Param("cadToUsd") BigDecimal cadToUsdRate,
-            @Param("day") LocalDate day
-    );
-
-    @Query(value = """
-        select
-            closed_at as period,
-            sum(
-                case
-                    when currency = 'CAD' then realized_pnl * CAST(:cadToUsd AS numeric)
-                    else realized_pnl
-                end
-            ) as pnl,
-            count(*) as trades
-        from trades
-        where user_id = :userId
-          and closed_at >= :startDate
-          and closed_at < :endDate
-        group by closed_at
-        order by pnl desc
-        limit 1
-        """, nativeQuery = true)
-    DailyAggregateProjection findBestDayByUserIdAndDateRange(
-            @Param("userId") String userId,
-            @Param("cadToUsd") BigDecimal cadToUsdRate,
-            @Param("startDate") LocalDate startDate,
-            @Param("endDate") LocalDate endDate
-    );
 
     @Query(value = """
         select
@@ -242,31 +142,6 @@ public interface TradeRepository extends JpaRepository<Trade, UUID>, JpaSpecific
     MonthlyAggregateProjection findBestMonthByUserId(@Param("userId") String userId, @Param("cadToUsd") BigDecimal cadToUsdRate);
 
     @Query(value = """
-        select
-            to_char(closed_at, 'YYYY-MM') as period,
-            sum(
-                case
-                    when currency = 'CAD' then realized_pnl * CAST(:cadToUsd AS numeric)
-                    else realized_pnl
-                end
-            ) as pnl,
-            count(*) as trades
-        from trades
-        where user_id = :userId
-          and closed_at >= :startDate
-          and closed_at < :endDate
-        group by to_char(closed_at, 'YYYY-MM')
-        order by pnl desc
-        limit 1
-        """, nativeQuery = true)
-    MonthlyAggregateProjection findBestMonthByUserIdAndDateRange(
-            @Param("userId") String userId,
-            @Param("cadToUsd") BigDecimal cadToUsdRate,
-            @Param("startDate") LocalDate startDate,
-            @Param("endDate") LocalDate endDate
-    );
-
-    @Query(value = """
         select sum(
             case
                 when currency = 'CAD' then (
@@ -281,29 +156,6 @@ public interface TradeRepository extends JpaRepository<Trade, UUID>, JpaSpecific
         where user_id = :userId
         """, nativeQuery = true)
     BigDecimal sumNotionalByUserId(@Param("userId") String userId, @Param("cadToUsd") BigDecimal cadToUsdRate);
-
-    @Query(value = """
-        select sum(
-            case
-                when currency = 'CAD' then (
-                    entry_price * quantity *
-                    case when asset_type = 'OPTION' then 100 else 1 end
-                ) * CAST(:cadToUsd AS numeric)
-                else entry_price * quantity *
-                    case when asset_type = 'OPTION' then 100 else 1 end
-            end
-        )
-        from trades
-        where user_id = :userId
-          and closed_at >= :startDate
-          and closed_at < :endDate
-        """, nativeQuery = true)
-    BigDecimal sumNotionalByUserIdAndDateRange(
-            @Param("userId") String userId,
-            @Param("cadToUsd") BigDecimal cadToUsdRate,
-            @Param("startDate") LocalDate startDate,
-            @Param("endDate") LocalDate endDate
-    );
 
     interface DailyAggregateProjection {
         LocalDate getPeriod();

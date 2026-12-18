@@ -39,7 +39,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -291,9 +293,6 @@ public class TradeService {
                 .toList();
     }
 
-    /**
-     * Calendar buckets net only the closing month's margin on the close date.
-     */
     public PnlSummaryResponse summarize(String userId, YearMonth month) {
         List<Trade> trades;
         if (month != null) {
@@ -305,26 +304,8 @@ public class TradeService {
         }
         BigDecimal cadToUsdRate = exchangeRateService.cadToUsd();
 
-        Map<LocalDate, PnlBucketTotals> byDay = new TreeMap<>(Comparator.reverseOrder());
-        Map<YearMonth, PnlBucketTotals> byMonth = new TreeMap<>(Comparator.reverseOrder());
-        for (Trade trade : trades) {
-            LocalDate closingMonthStart = trade.getClosedAt().withDayOfMonth(1);
-            BigDecimal priorMargin = marginInUsdBefore(trade, closingMonthStart, cadToUsdRate);
-            BigDecimal marginFee = marginInUsdBefore(trade, trade.getClosedAt(), cadToUsdRate).subtract(priorMargin);
-            BigDecimal pnl = toUsd(trade, cadToUsdRate).add(priorMargin);
-            BigDecimal notional = toUsdNotional(trade, cadToUsdRate);
-            byDay.computeIfAbsent(trade.getClosedAt(), key -> new PnlBucketTotals())
-                    .addTrade(pnl, notional, marginFee);
-            byMonth.computeIfAbsent(YearMonth.from(trade.getClosedAt()), key -> new PnlBucketTotals())
-                    .addTrade(pnl, notional, marginFee);
-        }
-
-        List<PnlBucketResponse> daily = byDay.entrySet().stream()
-                .map(entry -> entry.getValue().toResponse(entry.getKey().toString()))
-                .toList();
-        List<PnlBucketResponse> monthly = byMonth.entrySet().stream()
-                .map(entry -> entry.getValue().toResponse(entry.getKey().toString()))
-                .toList();
+        List<PnlBucketResponse> daily = bucketPnl(trades, Function.identity(), cadToUsdRate);
+        List<PnlBucketResponse> monthly = bucketPnl(trades, YearMonth::from, cadToUsdRate);
         BigDecimal total = monthly.stream()
                 .map(PnlBucketResponse::pnl)
                 .reduce(BigDecimal.ZERO, BigDecimal::add)
@@ -340,6 +321,26 @@ public class TradeService {
                 cadToUsdRate,
                 exchangeRateService.lastUpdatedOn()
         );
+    }
+
+    /**
+     * Groups trades by close date, newest period first. Each trade nets only the margin of its closing month.
+     */
+    private <P extends Comparable<? super P>> List<PnlBucketResponse> bucketPnl(
+            List<Trade> trades, Function<LocalDate, P> toPeriod, BigDecimal cadToUsdRate
+    ) {
+        Map<P, PnlBucketTotals> totalsByPeriod = new TreeMap<>(Comparator.reverseOrder());
+        for (Trade trade : trades) {
+            LocalDate closingMonthStart = trade.getClosedAt().withDayOfMonth(1);
+            BigDecimal priorMargin = marginInUsdBefore(trade, closingMonthStart, cadToUsdRate);
+            BigDecimal marginFee = marginInUsdBefore(trade, trade.getClosedAt(), cadToUsdRate).subtract(priorMargin);
+            BigDecimal pnl = toUsd(trade, cadToUsdRate).add(priorMargin);
+            totalsByPeriod.computeIfAbsent(toPeriod.apply(trade.getClosedAt()), key -> new PnlBucketTotals())
+                    .addTrade(pnl, toUsdNotional(trade, cadToUsdRate), marginFee);
+        }
+        return totalsByPeriod.entrySet().stream()
+                .map(entry -> entry.getValue().toResponse(entry.getKey().toString()))
+                .toList();
     }
 
     /**
@@ -411,41 +412,25 @@ public class TradeService {
 
     /**
      * Scoped aggregate stats for a year.
-     * Margin accrues while a position is held. Realized P/L and trade counts follow its close date.
+     * Trade counts and P/L before margin follow the close date. Margin counts in the year it accrues, so a
+     * position held across a year end adds its margin to both years.
+     * Best month and best day match the calendar buckets.
      * When month is provided, best day is computed for that month.
      * When day is provided, best day is that exact day.
      */
     public AggregateStatsResponse getScopedAggregateStats(String userId, Integer year, YearMonth month, LocalDate day) {
         int scopedYear = resolveScopedYear(userId, year, month, day);
-        YearMonth yearStart = YearMonth.of(scopedYear, 1);
-        LocalDate startDate = yearStart.atDay(1);
+        LocalDate startDate = LocalDate.of(scopedYear, 1, 1);
         LocalDate endDate = startDate.plusYears(1);
 
         BigDecimal cadToUsdRate = exchangeRateService.cadToUsd();
-        int tradeCount = tradeRepository.countByUserIdAndDateRange(userId, startDate, endDate);
-        int tradedDays = tradeRepository.countTradedDaysByUserIdAndDateRange(userId, startDate, endDate);
+        List<Trade> trades = tradeRepository.findTradesClosedOrHeldOnMarginDuring(userId, startDate, endDate);
+        List<Trade> closedTrades = tradesClosedBefore(trades, endDate);
+        BigDecimal totalPnl = sumPnlForPeriod(trades, startDate, endDate, cadToUsdRate);
+        BigDecimal pnlPercent = computePnlPercent(totalPnl, sumNotional(closedTrades, cadToUsdRate));
 
-        BigDecimal totalPnl = tradeRepository.sumPnlByUserIdAndDateRange(userId, cadToUsdRate, startDate, endDate);
-        if (totalPnl == null) {
-            totalPnl = BigDecimal.ZERO;
-        }
-        totalPnl = totalPnl.setScale(2, RoundingMode.HALF_UP);
-
-        BigDecimal totalNotional = tradeRepository.sumNotionalByUserIdAndDateRange(
-                userId,
-                cadToUsdRate,
-                startDate,
-                endDate
-        );
-        BigDecimal pnlPercent = computePnlPercent(totalPnl, totalNotional);
-
-        TradeRepository.MonthlyAggregateProjection monthProjection = tradeRepository.findBestMonthByUserIdAndDateRange(
-                userId,
-                cadToUsdRate,
-                startDate,
-                endDate
-        );
-        PnlBucketResponse bestMonth = toBestMonthBucket(monthProjection);
+        List<PnlBucketResponse> daily = bucketPnl(closedTrades, Function.identity(), cadToUsdRate);
+        PnlBucketResponse bestMonth = bestBucket(bucketPnl(closedTrades, YearMonth::from, cadToUsdRate).stream());
 
         YearMonth scopedMonth = month != null
                 ? month
@@ -454,31 +439,15 @@ public class TradeService {
                         : bestMonth != null
                                 ? YearMonth.parse(bestMonth.period())
                                 : null;
-
-        PnlBucketResponse bestDay = null;
-        if (day != null) {
-            TradeRepository.DailyAggregateProjection dayProjection = tradeRepository.findDayByUserIdAndDate(
-                    userId,
-                    cadToUsdRate,
-                    day
-            );
-            bestDay = toBestDayBucket(dayProjection);
-        } else if (scopedMonth != null) {
-            LocalDate monthStart = scopedMonth.atDay(1);
-            LocalDate monthEnd = monthStart.plusMonths(1);
-            TradeRepository.DailyAggregateProjection dayProjection = tradeRepository.findBestDayByUserIdAndDateRange(
-                    userId,
-                    cadToUsdRate,
-                    monthStart,
-                    monthEnd
-            );
-            bestDay = toBestDayBucket(dayProjection);
-        }
+        String bestDayPeriod = day != null ? day.toString() : String.valueOf(scopedMonth);
+        PnlBucketResponse bestDay = bestBucket(
+                daily.stream().filter(bucket -> bucket.period().startsWith(bestDayPeriod))
+        );
 
         return new AggregateStatsResponse(
                 totalPnl,
-                tradeCount,
-                tradedDays,
+                closedTrades.size(),
+                daily.size(),
                 pnlPercent,
                 bestDay,
                 bestMonth,
@@ -487,7 +456,7 @@ public class TradeService {
                 scopedYear,
                 scopedMonth != null ? scopedMonth.toString() : null,
                 day != null ? day.toString() : null,
-                sumMarginAccrued(userId, startDate, endDate, cadToUsdRate)
+                sumMarginAccrued(trades, startDate, endDate, cadToUsdRate)
         );
     }
 
@@ -496,17 +465,16 @@ public class TradeService {
         LocalDate startDate = LocalDate.of(scopedYear, 1, 1);
         LocalDate endDate = startDate.plusYears(1);
         BigDecimal cadToUsdRate = exchangeRateService.cadToUsd();
-        BigDecimal totalPnl = tradeRepository.sumTaxablePnlByUserIdAndDateRange(
-                userId,
-                cadToUsdRate,
-                startDate,
-                endDate
-        );
-        if (totalPnl == null) {
-            totalPnl = BigDecimal.ZERO;
-        }
+        Set<UUID> taxFreeAccountIds = accountRepository.findByUserIdOrderByCreatedAtDesc(userId).stream()
+                .filter(Account::isTaxFree)
+                .map(Account::getId)
+                .collect(Collectors.toSet());
+        List<Trade> taxableTrades = tradeRepository.findTradesClosedOrHeldOnMarginDuring(userId, startDate, endDate)
+                .stream()
+                .filter(trade -> !taxFreeAccountIds.contains(trade.getAccountId()))
+                .toList();
         return new TaxablePnlResponse(
-                totalPnl.setScale(2, RoundingMode.HALF_UP),
+                sumPnlForPeriod(taxableTrades, startDate, endDate, cadToUsdRate),
                 cadToUsdRate,
                 exchangeRateService.lastUpdatedOn(),
                 scopedYear
@@ -516,15 +484,11 @@ public class TradeService {
     public List<AccountStatsResponse> getAccountStats(String userId, Integer year) {
         int scopedYear = year != null ? year : resolveScopedYear(userId, null, null, null);
         LocalDate startDate = LocalDate.of(scopedYear, 1, 1);
-        LocalDate endDate = startDate.plusYears(1).minusDays(1);
+        LocalDate endDate = startDate.plusYears(1);
         BigDecimal cadToUsdRate = exchangeRateService.cadToUsd();
         Map<UUID, String> accountNames = accountRepository.findByUserIdOrderByCreatedAtDesc(userId).stream()
                 .collect(Collectors.toMap(Account::getId, Account::getName));
-        List<Trade> trades = tradeRepository.findByUserIdAndClosedAtBetweenOrderByClosedAtDesc(
-                userId,
-                startDate,
-                endDate
-        );
+        List<Trade> trades = tradeRepository.findTradesClosedOrHeldOnMarginDuring(userId, startDate, endDate);
 
         Map<UUID, List<Trade>> tradesByAccount = new HashMap<>();
         trades.forEach(trade -> tradesByAccount.computeIfAbsent(trade.getAccountId(), ignored -> new ArrayList<>()).add(trade));
@@ -538,11 +502,14 @@ public class TradeService {
     private AccountStatsResponse buildAccountStats(
             UUID accountId,
             Map<UUID, String> accountNames,
-            List<Trade> trades,
+            List<Trade> accountTrades,
             BigDecimal cadToUsdRate,
             int year
     ) {
-        BigDecimal totalPnl = sumPnl(trades, cadToUsdRate);
+        LocalDate startDate = LocalDate.of(year, 1, 1);
+        LocalDate endDate = startDate.plusYears(1);
+        List<Trade> trades = tradesClosedBefore(accountTrades, endDate);
+        BigDecimal totalPnl = sumPnlForPeriod(accountTrades, startDate, endDate, cadToUsdRate);
         BigDecimal totalNotional = sumNotional(trades, cadToUsdRate);
         BigDecimal pnlPercent = computePnlPercent(totalPnl, totalNotional);
         int activeMonths = (int) trades.stream()
@@ -901,30 +868,8 @@ public class TradeService {
         return LocalDate.now().getYear();
     }
 
-    private PnlBucketResponse toBestDayBucket(TradeRepository.DailyAggregateProjection projection) {
-        if (projection == null || projection.getPeriod() == null || projection.getPnl() == null) {
-            return null;
-        }
-        return new PnlBucketResponse(
-                projection.getPeriod().toString(),
-                projection.getPnl().setScale(2, RoundingMode.HALF_UP),
-                projection.getTrades(),
-                null,
-                null
-        );
-    }
-
-    private PnlBucketResponse toBestMonthBucket(TradeRepository.MonthlyAggregateProjection projection) {
-        if (projection == null || projection.getPeriod() == null || projection.getPnl() == null) {
-            return null;
-        }
-        return new PnlBucketResponse(
-                projection.getPeriod(),
-                projection.getPnl().setScale(2, RoundingMode.HALF_UP),
-                projection.getTrades(),
-                null,
-                null
-        );
+    private PnlBucketResponse bestBucket(Stream<PnlBucketResponse> buckets) {
+        return buckets.max(Comparator.comparing(PnlBucketResponse::pnl)).orElse(null);
     }
 
     private void applyRequest(Trade trade, TradeRequest request, String userId) {
@@ -980,21 +925,33 @@ public class TradeService {
                 .setScale(2, RoundingMode.HALF_UP);
     }
 
-    private BigDecimal sumMarginAccrued(
-            String userId, LocalDate startInclusive, LocalDate endExclusive, BigDecimal cadToUsdRate
+    private List<Trade> tradesClosedBefore(List<Trade> trades, LocalDate endExclusive) {
+        return trades.stream().filter(trade -> trade.getClosedAt().isBefore(endExclusive)).toList();
+    }
+
+    /**
+     * P/L before margin of the trades closed in the period, minus the margin accrued in it. Expects the trades
+     * from {@link TradeRepository#findTradesClosedOrHeldOnMarginDuring}: recorded realized P/L deducts the whole
+     * holding's margin at close, which would charge earlier years' margin to the closing year.
+     */
+    private BigDecimal sumPnlForPeriod(
+            List<Trade> trades, LocalDate startInclusive, LocalDate endExclusive, BigDecimal cadToUsdRate
     ) {
-        // Subtract cumulative charges so extending a trade cannot change an earlier year's cents.
-        return tradeRepository.findMarginTradesHeldDuring(userId, startInclusive, endExclusive).stream()
-                .map(trade -> marginInUsdBefore(trade, endExclusive, cadToUsdRate)
-                        .subtract(marginInUsdBefore(trade, startInclusive, cadToUsdRate)))
+        return tradesClosedBefore(trades, endExclusive).stream()
+                .map(trade -> toUsd(trade, cadToUsdRate)
+                        .add(marginInUsdBefore(trade, trade.getClosedAt(), cadToUsdRate)))
                 .reduce(BigDecimal.ZERO, BigDecimal::add)
+                .subtract(sumMarginAccrued(trades, startInclusive, endExclusive, cadToUsdRate))
                 .setScale(2, RoundingMode.HALF_UP);
     }
 
-    private BigDecimal sumPnl(List<Trade> trades, BigDecimal cadToUsdRate) {
+    private BigDecimal sumMarginAccrued(
+            List<Trade> trades, LocalDate startInclusive, LocalDate endExclusive, BigDecimal cadToUsdRate
+    ) {
+        // Subtract cumulative charges so extending a trade cannot change an earlier year's cents.
         return trades.stream()
-                .map(trade -> toUsd(trade, cadToUsdRate))
-                .filter(Objects::nonNull)
+                .map(trade -> marginInUsdBefore(trade, endExclusive, cadToUsdRate)
+                        .subtract(marginInUsdBefore(trade, startInclusive, cadToUsdRate)))
                 .reduce(BigDecimal.ZERO, BigDecimal::add)
                 .setScale(2, RoundingMode.HALF_UP);
     }

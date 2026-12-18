@@ -25,6 +25,7 @@ import com.transactionapi.repository.AccountRepository;
 import com.transactionapi.repository.TradeHistoryRepository;
 import com.transactionapi.repository.TradeRepository;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.util.List;
@@ -510,21 +511,101 @@ class TradeServiceTest {
     }
 
     @Test
-    void scopedStatsSplitMarginByYearAndKeepRealizedPnlOnTheCloseDate() {
+    void scopedStatsChargeMarginToTheYearItAccruesAndKeepTradesOnTheCloseDate() {
         // $1 per day, including the open date and excluding the close date.
         createMarginTrade(LocalDate.of(2026, 12, 1), LocalDate.of(2027, 1, 11));
 
         AggregateStatsResponse openingYear = tradeService.getScopedAggregateStats(USER_ID, 2026, null, null);
         assertThat(openingYear.marginFee()).isEqualByComparingTo("31.00");
         assertThat(openingYear.tradeCount()).isZero();
-        assertThat(openingYear.totalPnl()).isZero();
+        assertThat(openingYear.totalPnl()).isEqualByComparingTo("-31.00");
+        assertThat(openingYear.pnlPercent()).isNull();
+        assertThat(openingYear.bestMonth()).isNull();
+        assertThat(openingYear.bestDay()).isNull();
 
         AggregateStatsResponse closingYear = tradeService.getScopedAggregateStats(
                 USER_ID, 2027, YearMonth.of(2027, 1), null
         );
         assertThat(closingYear.marginFee()).isEqualByComparingTo("10.00");
         assertThat(closingYear.tradeCount()).isOne();
-        assertThat(closingYear.totalPnl()).isEqualByComparingTo("59.00");
+        assertThat(closingYear.totalPnl()).isEqualByComparingTo("90.00");
+        assertThat(closingYear.pnlPercent()).isEqualByComparingTo("9.00");
+    }
+
+    @Test
+    void closingOnJanuaryFirstLeavesAllTheMarginInThePriorYear() {
+        createMarginTrade(LocalDate.of(2026, 12, 1), LocalDate.of(2027, 1, 1));
+
+        assertThat(tradeService.getScopedAggregateStats(USER_ID, 2026, null, null).totalPnl())
+                .isEqualByComparingTo("-31.00");
+        AggregateStatsResponse closingYear = tradeService.getScopedAggregateStats(USER_ID, 2027, null, null);
+        assertThat(closingYear.totalPnl()).isEqualByComparingTo("100.00");
+        assertThat(closingYear.marginFee()).isZero();
+    }
+
+    @Test
+    void bestMonthAndBestDayMatchTheCalendarBuckets() {
+        // $1 per day: 61 days before March and 9 days in March.
+        createMarginTrade(LocalDate.of(2026, 12, 30), LocalDate.of(2027, 3, 10));
+
+        PnlSummaryResponse march = tradeService.summarize(USER_ID, YearMonth.of(2027, 3));
+        assertThat(march.totalPnl()).isEqualByComparingTo("91.00");
+
+        AggregateStatsResponse year = tradeService.getScopedAggregateStats(USER_ID, 2027, null, null);
+        assertThat(year.bestMonth()).isEqualTo(march.monthly().getFirst());
+        assertThat(year.bestDay()).isEqualTo(march.daily().getFirst());
+        assertThat(tradeService.getScopedAggregateStats(USER_ID, null, null, LocalDate.of(2027, 3, 10)).bestDay())
+                .isEqualTo(march.daily().getFirst());
+        assertThat(year.totalPnl()).isEqualByComparingTo("32.00");
+    }
+
+    @Test
+    void accountAndTaxablePnlChargeMarginToTheYearItAccrues() {
+        Account taxableAccount = createAccount("Interactive Brokers");
+        Account taxFreeAccount = createAccount("Questrade TFSA");
+        taxFreeAccount.setTaxFree(true);
+        accountRepository.save(taxFreeAccount);
+        createMarginTrade(LocalDate.of(2026, 12, 1), LocalDate.of(2027, 1, 11), taxableAccount.getId());
+        createMarginTrade(LocalDate.of(2026, 12, 22), LocalDate.of(2027, 1, 6), taxFreeAccount.getId());
+
+        assertThat(tradeService.getTaxablePnl(USER_ID, 2026).totalPnl()).isEqualByComparingTo("-31.00");
+        assertThat(tradeService.getTaxablePnl(USER_ID, 2027).totalPnl()).isEqualByComparingTo("90.00");
+
+        List<AccountStatsResponse> openingYear = tradeService.getAccountStats(USER_ID, 2026);
+        assertThat(openingYear).extracting(AccountStatsResponse::accountName)
+                .containsExactly("Questrade TFSA", "Interactive Brokers");
+        assertThat(openingYear).extracting(stats -> stats.totalPnl().toPlainString())
+                .containsExactly("-10.00", "-31.00");
+        assertThat(openingYear).allSatisfy(stats -> {
+            assertThat(stats.tradeCount()).isZero();
+            assertThat(stats.averageTradePnl()).isZero();
+        });
+
+        List<AccountStatsResponse> closingYear = tradeService.getAccountStats(USER_ID, 2027);
+        assertThat(closingYear).extracting(stats -> stats.totalPnl().toPlainString())
+                .containsExactly("95.00", "90.00");
+        assertThat(closingYear).extracting(AccountStatsResponse::tradeCount).containsExactly(1, 1);
+    }
+
+    @Test
+    void cadMarginHeldAcrossYearsAddsUpToTheRecordedPnl() {
+        TradeResponse trade = tradeService.createTrade(new TradeRequest(
+                "SHOP", AssetType.STOCK, Currency.CAD, TradeDirection.LONG, 10,
+                new BigDecimal("100.00"), new BigDecimal("110.00"), BigDecimal.ZERO, new BigDecimal("36.50"),
+                null, null, null, null, LocalDate.of(2025, 11, 1), LocalDate.of(2027, 1, 11), null
+        ), USER_ID);
+
+        AggregateStatsResponse closingYear = tradeService.getScopedAggregateStats(USER_ID, 2027, null, null);
+        BigDecimal allYears = List.of(2025, 2026, 2027).stream()
+                .map(year -> tradeService.getScopedAggregateStats(USER_ID, year, null, null).totalPnl())
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+        assertThat(allYears).isEqualByComparingTo(
+                trade.realizedPnl().multiply(closingYear.cadToUsdRate()).setScale(2, RoundingMode.HALF_UP)
+        );
+        assertThat(closingYear.totalPnl()).isEqualByComparingTo(
+                tradeService.summarize(USER_ID, YearMonth.of(2027, 1)).totalPnl()
+        );
     }
 
     @Test
@@ -554,7 +635,7 @@ class TradeServiceTest {
         assertThat(tradeService.getScopedAggregateStats(USER_ID, 2026, null, null).marginFee())
                 .isEqualByComparingTo("33.97");
         AggregateStatsResponse closingYear = tradeService.getScopedAggregateStats(USER_ID, 2027, null, null);
-        assertThat(closingYear.totalPnl()).isEqualByComparingTo("-49.32");
+        assertThat(closingYear.totalPnl()).isEqualByComparingTo("-15.35");
         assertThat(closingYear.marginFee()).isEqualByComparingTo("15.35");
         PnlSummaryResponse january = tradeService.summarize(USER_ID, YearMonth.of(2027, 1));
         assertThat(january.monthly().getFirst().marginFee()).isEqualByComparingTo(closingYear.marginFee());
@@ -562,6 +643,10 @@ class TradeServiceTest {
     }
 
     private void createMarginTrade(LocalDate openedAt, LocalDate closedAt) {
+        createMarginTrade(openedAt, closedAt, null);
+    }
+
+    private void createMarginTrade(LocalDate openedAt, LocalDate closedAt, UUID accountId) {
         tradeService.createTrade(
                 new TradeRequest(
                         "MSFT",
@@ -573,7 +658,7 @@ class TradeServiceTest {
                         new BigDecimal("110.00"),
                         BigDecimal.ZERO,
                         new BigDecimal("36.50"),
-                        null,
+                        accountId,
                         null,
                         null,
                         null,
