@@ -32,7 +32,10 @@ require a pass for every year it covers, or stay admin-only.
   realized P/L) and its account's name and tax-free flag. User preferences, account default fees and
   margin rates (they only prefill new trades), and trade history snapshots play no part.
 - Per-trade money math lives in `TradeCalculations`, shared with `TradeService`, so recorded P/L,
-  dashboard stats and reports always agree.
+  dashboard stats and reports use the same amounts for each trade.
+- Reports deduct a trade's whole margin interest in its closing year, as recorded. The dashboard's
+  yearly P/L deducts margin in the year it accrues, so for positions held across a year end it differs
+  from `netRealizedPnl` (see `marginInterestAccrued` below).
 
 ## Filters (shared request shape)
 
