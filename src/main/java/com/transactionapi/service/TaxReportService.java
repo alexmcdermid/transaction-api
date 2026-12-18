@@ -161,7 +161,7 @@ public class TaxReportService {
     }
 
     public TaxReportSummaryResponse summary(String authUserId, TaxReportFilters filters) {
-        return summarize(loadReportData(authUserId, filters));
+        return summarize(loadReportData(authUserId, filters, Specification.unrestricted()));
     }
 
     /**
@@ -169,17 +169,11 @@ public class TaxReportService {
      * report of the summary.
      */
     public TaxReportExport export(String authUserId, TaxReportExportRequest request) {
-        requireTodayForClosedOrOpenTrades(request);
-        TaxReportData data = loadReportData(authUserId, request.filters());
+        TaxReportData data = loadReportData(authUserId, request.filters(), closeDateCondition(request));
         byte[] content = switch (request.reportType()) {
             case TRANSACTIONS -> utf8(taxReportCsvWriter.transactions(loadTransactions(data), data.accounts()));
-            case TRADE_LEDGER -> utf8(taxReportCsvWriter.tradeLedger(
+            case TRADE_LEDGER, CLOSED_TRADES, OPEN_TRADES -> utf8(taxReportCsvWriter.tradeLedger(
                     data.trades(),
-                    data.accounts(),
-                    Boolean.TRUE.equals(request.includeNotes())
-            ));
-            case CLOSED_TRADES, OPEN_TRADES -> utf8(taxReportCsvWriter.tradeLedger(
-                    closedOrOpenTrades(data.trades(), request),
                     data.accounts(),
                     Boolean.TRUE.equals(request.includeNotes())
             ));
@@ -198,33 +192,35 @@ public class TaxReportService {
         return csv.getBytes(StandardCharsets.UTF_8);
     }
 
-    private static void requireTodayForClosedOrOpenTrades(TaxReportExportRequest request) {
-        boolean dependsOnToday = request.reportType() == TaxReportExportType.CLOSED_TRADES
-                || request.reportType() == TaxReportExportType.OPEN_TRADES;
-        if (dependsOnToday && request.today() == null) {
+    /**
+     * The close-date condition of closed and open trade exports; other exports have none. Every trade stores a
+     * close date, planned or actual, so one closing before today is closed and one closing after today is
+     * open. Trades closing today are in either report only when the caller asks.
+     */
+    private static Specification<Trade> closeDateCondition(TaxReportExportRequest request) {
+        boolean closedTrades = request.reportType() == TaxReportExportType.CLOSED_TRADES;
+        if (!closedTrades && request.reportType() != TaxReportExportType.OPEN_TRADES) {
+            return Specification.unrestricted();
+        }
+        LocalDate today = request.today();
+        if (today == null) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
                     "Today is required for closed and open trades"
             );
         }
-    }
-
-    /**
-     * Every trade stores a close date, planned or actual, so one closing before today is closed and one
-     * closing after today is open. Trades closing today are in either report only when the caller asks.
-     */
-    private static List<Trade> closedOrOpenTrades(List<Trade> trades, TaxReportExportRequest request) {
         boolean includeTradesClosingToday = Boolean.TRUE.equals(request.includeTradesClosingToday());
-        return trades.stream()
-                .filter(trade -> {
-                    if (trade.getClosedAt().isEqual(request.today())) {
-                        return includeTradesClosingToday;
-                    }
-                    return request.reportType() == TaxReportExportType.CLOSED_TRADES
-                            ? trade.getClosedAt().isBefore(request.today())
-                            : trade.getClosedAt().isAfter(request.today());
-                })
-                .toList();
+        return (root, query, criteriaBuilder) -> {
+            Path<LocalDate> closedAt = root.get("closedAt");
+            if (closedTrades) {
+                return includeTradesClosingToday
+                        ? criteriaBuilder.lessThanOrEqualTo(closedAt, today)
+                        : criteriaBuilder.lessThan(closedAt, today);
+            }
+            return includeTradesClosingToday
+                    ? criteriaBuilder.greaterThanOrEqualTo(closedAt, today)
+                    : criteriaBuilder.greaterThan(closedAt, today);
+        };
     }
 
     private void requireValidTaxYear(Integer taxYear) {
@@ -237,7 +233,11 @@ public class TaxReportService {
         }
     }
 
-    private TaxReportData loadReportData(String authUserId, TaxReportFilters requestedFilters) {
+    private TaxReportData loadReportData(
+            String authUserId,
+            TaxReportFilters requestedFilters,
+            Specification<Trade> closeDateCondition
+    ) {
         SelectedFilters filters = SelectedFilters.of(requestedFilters);
         requireValidTaxYear(filters.taxYear());
 
@@ -246,18 +246,18 @@ public class TaxReportService {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Account access denied");
         }
 
-        Specification<Trade> closedTrades = matchingFilters(authUserId, filters);
-        Specification<Trade> marginTrades = matchingFilters(authUserId, filters).and(onMargin());
+        Specification<Trade> trades = matchingFilters(authUserId, filters).and(closeDateCondition);
+        Specification<Trade> marginTrades = trades.and(onMargin());
         if (filters.taxYear() != null) {
             LocalDate yearStart = LocalDate.of(filters.taxYear(), 1, 1);
             LocalDate nextYearStart = yearStart.plusYears(1);
-            closedTrades = closedTrades.and(closedBetween(yearStart, nextYearStart));
+            trades = trades.and(closedBetween(yearStart, nextYearStart));
             marginTrades = marginTrades.and(heldBetween(yearStart, nextYearStart));
         }
         return new TaxReportData(
                 authUserId,
                 filters,
-                tradeRepository.findAll(closedTrades, LEDGER_ORDER),
+                tradeRepository.findAll(trades, LEDGER_ORDER),
                 tradeRepository.findAll(marginTrades),
                 accounts
         );
