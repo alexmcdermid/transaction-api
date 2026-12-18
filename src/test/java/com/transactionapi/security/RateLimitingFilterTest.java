@@ -74,13 +74,13 @@ class RateLimitingFilterTest {
     }
 
     @Test
-    void adminsHaveNoRequestLimitWhileOtherSignedInUsersKeepTheirs() throws Exception {
+    void adminsGetAHigherRequestLimitThanOtherSignedInUsers() throws Exception {
         UserIdResolver resolver = new UserIdResolver(org.mockito.Mockito.mock(UserService.class));
         ReflectionTestUtils.setField(resolver, "adminEmails", "admin@example.com");
         ReflectionTestUtils.invokeMethod(resolver, "init");
-        RateLimitingFilter filter = new RateLimitingFilter(new RateLimiterService(2, 2, 60_000, 100), resolver);
+        RateLimitingFilter filter = new RateLimitingFilter(new RateLimiterService(2, 3, 2, 60_000, 100), resolver);
 
-        assertThat(responseStatuses(filter, "admin-1", "Admin@example.com")).containsOnly(200);
+        assertThat(responseStatuses(filter, "admin-1", "Admin@example.com")).containsExactly(200, 200, 200, 429);
         assertThat(responseStatuses(filter, "user-1", "user@example.com")).containsExactly(200, 200, 429, 429);
         assertThat(responseStatuses(filter, "user-2", null)).containsExactly(200, 200, 429, 429);
     }

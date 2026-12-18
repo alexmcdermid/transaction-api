@@ -91,7 +91,7 @@ sequenceDiagram
     end
     browser->>api: Later calls, e.g. GET /api/v1/trades, cookies sent
     Note over browser,api: POST, PUT and DELETE also send X-XSRF-TOKEN
-    api->>api: Filters: 7-day absolute session limit, rate limit (admins exempt), legal agreement
+    api->>api: Filters: 7-day absolute session limit, rate limit (higher for admins), legal agreement
     api->>db: Queries scoped to the caller's user_id
     api-->>browser: JSON
     browser->>api: POST /api/v1/auth/logout with X-XSRF-TOKEN
