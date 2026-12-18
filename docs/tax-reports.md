@@ -3,8 +3,8 @@
 Tax reports summarize a user's closed trades, round them up per position, and export them. Exports
 are split in two:
 
-- **Raw CSVs** (`TRANSACTIONS`, `TRADE_LEDGER`): the recorded data, filterable by year, account and
-  ticker, with nothing computed beyond each row's own arithmetic.
+- **Raw CSVs** (`TRANSACTIONS`, `TRADE_LEDGER`, `CLOSED_TRADES`, `OPEN_TRADES`): the recorded data,
+  filterable by year, account and ticker, with nothing computed beyond each row's own arithmetic.
 - **Computed reports** (`WORKBOOK` as Excel, `PDF_REPORT`): the tracker's figures in each trade's
   currency, next to a **CRA view** in Canadian dollars with pooled average cost, realized gains by tax
   year, superficial losses, option premiums and margin interest.
@@ -71,8 +71,8 @@ every year.
 - Rows sort by `closed_at`, then trade id, so output is deterministic.
 - Every query of one report runs in a single read-only `REPEATABLE READ` transaction, so a trade saved
   while a report runs is either in all of its figures or none.
-- Checks run in this order: request-body validation (`400`), admin (`403`), the tax year (`400`),
-  then account ownership (`403`).
+- Checks run in this order: request-body validation (`400`), admin (`403`), `today` for closed and open
+  trade exports (`400`), the tax year (`400`), then account ownership (`403`).
 
 ## `GET /api/v1/reports/tax-years`
 
@@ -218,12 +218,13 @@ yearly margin stat:
 { "reportType": "TRANSACTIONS", "filters": { "taxYear": 2025, "symbols": ["AAPL"] }, "includeNotes": false }
 ```
 
-- `reportType` is required: `TRANSACTIONS` or `TRADE_LEDGER` (CSV), `WORKBOOK` (Excel), or
-  `PDF_REPORT`.
+- `reportType` is required: `TRANSACTIONS`, `TRADE_LEDGER`, `CLOSED_TRADES` or `OPEN_TRADES` (CSV),
+  `WORKBOOK` (Excel), or `PDF_REPORT`.
 - `filters` is optional (shape above); none exports every year.
-- `includeNotes` only affects `TRADE_LEDGER`. It is a `Boolean`, so omitted or `null` means `false`.
-  It is not a primitive because Jackson 3 fails on `null` primitives (`FAIL_ON_NULL_FOR_PRIMITIVES`
-  is on by default).
+- `today` and `includeTradesClosingToday` only affect `CLOSED_TRADES` and `OPEN_TRADES` (below).
+- `includeNotes` only affects `TRADE_LEDGER`, `CLOSED_TRADES` and `OPEN_TRADES`. It is a `Boolean`, so
+  omitted or `null` means `false`. It is not a primitive because Jackson 3 fails on `null` primitives
+  (`FAIL_ON_NULL_FOR_PRIMITIVES` is on by default).
 - Response `200`, `Content-Disposition: attachment; filename="..."`, `X-Content-Type-Options: nosniff`,
   `Cache-Control: no-store`, and the format's `Content-Type`: `text/csv;charset=UTF-8`,
   `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` or `application/pdf`. The body
@@ -233,11 +234,32 @@ yearly margin stat:
   filename.
 - A valid empty CSV is the header row only.
 
+### Closed and open trades
+
+```json
+{ "reportType": "OPEN_TRADES", "today": "2026-12-18", "includeTradesClosingToday": true }
+```
+
+Every trade stores a `closed_at`, planned or actual, so the close date alone decides which report a trade
+is in. Both have the trade ledger's columns; for an open trade the exit price and P/L are the planned ones.
+
+| `closed_at` | `CLOSED_TRADES` | `OPEN_TRADES` |
+| --- | --- | --- |
+| before `today` | yes | no |
+| `today` | only with `includeTradesClosingToday` | only with `includeTradesClosingToday` |
+| after `today` | no | yes |
+
+- `today` is required, otherwise `400 Today is required for closed and open trades`. It is the user's
+  local date, sent by the client, because the server's date can already be tomorrow.
+- `includeTradesClosingToday` omitted or `null` means `false`.
+- Filters apply as in every export. `taxYear` still means the closing year, so leave it null for every
+  closed or open trade; open trades closing after the current year are only reachable that way.
+
 ### Filenames
 
 `tradelog-<year or all-years>-<slug>[-<filters>].<csv|xlsx|pdf>`, so exports for different accounts
 or symbols don't overwrite each other in a downloads folder. Slugs: `transactions`, `trade-ledger`,
-`workbook` and `report`.
+`closed-trades`, `open-trades`, `workbook` and `report`.
 
 The filter suffix lists, in order: up to two selected account names (lower-case), `unassigned`, up to
 three symbols, then any asset type, currency and direction filters (lower-case). Names keep ASCII
@@ -250,7 +272,7 @@ suffix over 60 characters becomes `filtered`. Examples:
 - `tradelog-all-years-workbook-tfsa-unassigned.xlsx`
 - `tradelog-2024-report-3-accounts-4-symbols-option.pdf`
 
-### CSV rules, shared by both raw exports
+### CSV rules, shared by every raw export
 
 - Use Apache Commons CSV (`CSVFormat.DEFAULT`, CRLF records). Never hand-roll quoting.
 - **Formula injection:** text cells (symbols, account names, notes) starting with `=`, `+`, `-`,

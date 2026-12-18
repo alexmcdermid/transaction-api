@@ -34,7 +34,7 @@ public class TaxReportCsvWriter {
     );
 
     /**
-     * Every filtered closed trade as recorded. Notes stay blank unless {@code includeNotes}. Gross P/L is
+     * The given trades as recorded. Notes stay blank unless {@code includeNotes}. Gross P/L is
      * exact, so it reconciles with recorded realized P/L.
      */
     String tradeLedger(List<Trade> trades, ReportAccounts accounts, boolean includeNotes) {

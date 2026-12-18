@@ -1,13 +1,15 @@
 package com.transactionapi.constants;
 
 /**
- * Tax report exports: raw CSVs (transactions and the trade ledger) and computed reports (the Excel workbook
- * and the PDF). The slug and extension name the downloaded file:
+ * Tax report exports: raw CSVs (transactions, the trade ledger, and its closed and open trades as of today)
+ * and computed reports (the Excel workbook and the PDF). The slug and extension name the downloaded file:
  * {@code tradelog-<year or all-years>-<slug>[-<filters>].<extension>}.
  */
 public enum TaxReportExportType {
     TRANSACTIONS("transactions", ExportFormat.CSV),
     TRADE_LEDGER("trade-ledger", ExportFormat.CSV),
+    CLOSED_TRADES("closed-trades", ExportFormat.CSV),
+    OPEN_TRADES("open-trades", ExportFormat.CSV),
     WORKBOOK("workbook", ExportFormat.XLSX),
     PDF_REPORT("report", ExportFormat.PDF);
 
