@@ -56,6 +56,11 @@ public class RateLimitingFilter extends OncePerRequestFilter {
             return;
         }
 
+        if (userIdResolver.isAdmin(authentication)) {
+            filterChain.doFilter(request, response);
+            return;
+        }
+
         String userId;
         try {
             userId = userIdResolver.requireUserId(authentication);
