@@ -169,11 +169,17 @@ public class TaxReportService {
      * report of the summary.
      */
     public TaxReportExport export(String authUserId, TaxReportExportRequest request) {
+        requireTodayForClosedOrOpenTrades(request);
         TaxReportData data = loadReportData(authUserId, request.filters());
         byte[] content = switch (request.reportType()) {
             case TRANSACTIONS -> utf8(taxReportCsvWriter.transactions(loadTransactions(data), data.accounts()));
             case TRADE_LEDGER -> utf8(taxReportCsvWriter.tradeLedger(
                     data.trades(),
+                    data.accounts(),
+                    Boolean.TRUE.equals(request.includeNotes())
+            ));
+            case CLOSED_TRADES, OPEN_TRADES -> utf8(taxReportCsvWriter.tradeLedger(
+                    closedOrOpenTrades(data.trades(), request),
                     data.accounts(),
                     Boolean.TRUE.equals(request.includeNotes())
             ));
@@ -190,6 +196,35 @@ public class TaxReportService {
 
     private static byte[] utf8(String csv) {
         return csv.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static void requireTodayForClosedOrOpenTrades(TaxReportExportRequest request) {
+        boolean dependsOnToday = request.reportType() == TaxReportExportType.CLOSED_TRADES
+                || request.reportType() == TaxReportExportType.OPEN_TRADES;
+        if (dependsOnToday && request.today() == null) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Today is required for closed and open trades"
+            );
+        }
+    }
+
+    /**
+     * Every trade stores a close date, planned or actual, so one closing before today is closed and one
+     * closing after today is open. Trades closing today are in either report only when the caller asks.
+     */
+    private static List<Trade> closedOrOpenTrades(List<Trade> trades, TaxReportExportRequest request) {
+        boolean includeTradesClosingToday = Boolean.TRUE.equals(request.includeTradesClosingToday());
+        return trades.stream()
+                .filter(trade -> {
+                    if (trade.getClosedAt().isEqual(request.today())) {
+                        return includeTradesClosingToday;
+                    }
+                    return request.reportType() == TaxReportExportType.CLOSED_TRADES
+                            ? trade.getClosedAt().isBefore(request.today())
+                            : trade.getClosedAt().isAfter(request.today());
+                })
+                .toList();
     }
 
     private void requireValidTaxYear(Integer taxYear) {

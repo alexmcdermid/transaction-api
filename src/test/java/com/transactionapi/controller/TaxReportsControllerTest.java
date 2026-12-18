@@ -260,7 +260,8 @@ class TaxReportsControllerTest {
     void exportsDownloadAsUncachedCsvAttachments(TaxReportExportType reportType) throws Exception {
         recordWin(ADMIN, "AAPL", null, LocalDate.of(TAX_YEAR, 4, 1));
 
-        byte[] body = postExport(ADMIN, "{\"reportType\":\"" + reportType.name() + "\",\"filters\":" + YEAR_FILTER + "}")
+        byte[] body = postExport(ADMIN, "{\"reportType\":\"" + reportType.name() + "\",\"filters\":" + YEAR_FILTER
+                        + ",\"today\":\"2026-01-01\"}")
                 .andExpect(status().isOk())
                 .andExpect(content().contentType(reportType.format().contentType()))
                 .andExpect(header().stringValues(
@@ -275,12 +276,43 @@ class TaxReportsControllerTest {
 
         String expectedStart = switch (reportType) {
             case TRANSACTIONS -> "transaction_id,trade_id,date,action,";
-            case TRADE_LEDGER -> "trade_id,account_id,account_name,";
+            case TRADE_LEDGER, CLOSED_TRADES, OPEN_TRADES -> "trade_id,account_id,account_name,";
             // An .xlsx file is a zip archive.
             case WORKBOOK -> "PK";
             case PDF_REPORT -> "%PDF-";
         };
         assertThat(new String(body, StandardCharsets.UTF_8)).startsWith(expectedStart);
+    }
+
+    @Test
+    void closedAndOpenTradesSplitOnTodayAndIncludeTodayOnlyWhenAsked() throws Exception {
+        LocalDate today = LocalDate.of(2026, 12, 18);
+        String closedLongAgo = recordWin(ADMIN, "AAPL", null, LocalDate.of(2024, 5, 1)).id().toString();
+        String closedYesterday = recordWin(ADMIN, "AAPL", null, today.minusDays(1)).id().toString();
+        String closingToday = recordWin(ADMIN, "MSFT", null, today).id().toString();
+        String closingTomorrow = recordWin(ADMIN, "AAPL", null, today.plusDays(1)).id().toString();
+        String closingNextYear = recordWin(ADMIN, "MSFT", null, LocalDate.of(2027, 1, 15)).id().toString();
+        recordWin(OTHER_ADMIN, "AAPL", null, today.plusDays(1));
+
+        String asOfToday = ",\"today\":\"" + today + "\"";
+        String includingToday = asOfToday + ",\"includeTradesClosingToday\":true";
+        assertThat(exportedTradeIds("CLOSED_TRADES", asOfToday)).containsExactly(closedLongAgo, closedYesterday);
+        assertThat(exportedTradeIds("CLOSED_TRADES", includingToday))
+                .containsExactly(closedLongAgo, closedYesterday, closingToday);
+        assertThat(exportedTradeIds("OPEN_TRADES", asOfToday)).containsExactly(closingTomorrow, closingNextYear);
+        assertThat(exportedTradeIds("OPEN_TRADES", includingToday))
+                .containsExactly(closingToday, closingTomorrow, closingNextYear);
+        assertThat(exportedTradeIds("OPEN_TRADES", includingToday + ",\"filters\":{\"symbols\":[\"AAPL\"]}"))
+                .containsExactly(closingTomorrow);
+    }
+
+    @Test
+    void closedAndOpenTradesNeedTheCallersDate() throws Exception {
+        for (String reportType : List.of("CLOSED_TRADES", "OPEN_TRADES")) {
+            postExport(ADMIN, "{\"reportType\":\"" + reportType + "\"}")
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.message").value("Today is required for closed and open trades"));
+        }
     }
 
     @Test
@@ -530,7 +562,11 @@ class TaxReportsControllerTest {
     }
 
     private List<String> exportedTradeIds(String filters) throws Exception {
-        return parseCsv(exportCsv(ADMIN, "{\"reportType\":\"TRADE_LEDGER\",\"filters\":" + filters + "}")).stream()
+        return exportedTradeIds("TRADE_LEDGER", ",\"filters\":" + filters);
+    }
+
+    private List<String> exportedTradeIds(String reportType, String otherFields) throws Exception {
+        return parseCsv(exportCsv(ADMIN, "{\"reportType\":\"" + reportType + "\"" + otherFields + "}")).stream()
                 .map(record -> record.get("trade_id"))
                 .toList();
     }
