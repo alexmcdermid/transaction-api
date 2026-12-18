@@ -20,6 +20,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.server.ResponseStatusException;
 
 @Component
 public class LegalAgreementFilter extends OncePerRequestFilter {
@@ -68,7 +69,14 @@ public class LegalAgreementFilter extends OncePerRequestFilter {
             return;
         }
 
-        String authId = userIdResolver.requireUserId(authentication);
+        String authId;
+        try {
+            authId = userIdResolver.requireUserId(authentication);
+        } catch (ResponseStatusException ex) {
+            // ApiExceptionHandler does not cover filters, so letting this through would answer 500.
+            writeError(response, ex.getStatusCode().value(), ex.getReason());
+            return;
+        }
         String email = userIdResolver.resolveEmail(authentication);
         User user = userService.getOrCreateUser(authId, email);
         if (userService.hasAcceptedLegalAgreement(user)) {
@@ -76,9 +84,13 @@ public class LegalAgreementFilter extends OncePerRequestFilter {
             return;
         }
 
-        response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+        writeError(response, HttpServletResponse.SC_FORBIDDEN, AGREEMENT_REQUIRED_MESSAGE);
+    }
+
+    private void writeError(HttpServletResponse response, int status, String message) throws IOException {
+        response.setStatus(status);
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-        response.getWriter().write("{\"message\":\"" + AGREEMENT_REQUIRED_MESSAGE + "\"}");
+        response.getWriter().write("{\"message\":\"" + message + "\"}");
     }
 
     private boolean shouldSkip(HttpServletRequest request) {

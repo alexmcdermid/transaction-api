@@ -15,6 +15,7 @@ import org.springframework.security.config.annotation.method.configuration.Enabl
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.HttpStatusEntryPoint;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
@@ -100,7 +101,8 @@ public class SecurityConfig {
         }
         http.addFilterBefore(headerUserAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
         http.addFilterBefore(absoluteSessionTimeoutFilter, HeaderUserAuthenticationFilter.class);
-        http.addFilterAfter(rateLimitingFilter, HeaderUserAuthenticationFilter.class);
+        // After every way of signing in (session, header, bearer), so no signed-in request skips these checks.
+        http.addFilterAfter(rateLimitingFilter, BearerTokenAuthenticationFilter.class);
         http.addFilterAfter(legalAgreementFilter, RateLimitingFilter.class);
         return http.build();
     }
