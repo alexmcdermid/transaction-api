@@ -10,6 +10,7 @@ import org.springframework.stereotype.Component;
 public class RateLimiterService {
 
     private final int maxRequests;
+    private final int maxAdminRequests;
     private final int maxPublicShareRequests;
     private final long windowMillis;
     private final int maxBuckets;
@@ -17,11 +18,13 @@ public class RateLimiterService {
 
     public RateLimiterService(
             @Value("${app.rate-limit.per-minute:100}") int maxRequests,
+            @Value("${app.rate-limit.admin-per-minute:5000}") int maxAdminRequests,
             @Value("${app.rate-limit.public-share-per-minute:20}") int maxPublicShareRequests,
             @Value("${app.rate-limit.window-ms:60000}") long windowMillis,
             @Value("${app.rate-limit.max-buckets:10000}") int maxBuckets
     ) {
         this.maxRequests = maxRequests;
+        this.maxAdminRequests = maxAdminRequests;
         this.maxPublicShareRequests = maxPublicShareRequests;
         this.windowMillis = windowMillis;
         this.maxBuckets = Math.max(1, maxBuckets);
@@ -29,6 +32,10 @@ public class RateLimiterService {
 
     public boolean allow(String userId) {
         return allowWithLimit(userId, maxRequests);
+    }
+
+    public boolean allowAdmin(String userId) {
+        return allowWithLimit(userId, maxAdminRequests);
     }
 
     public boolean allowPublicShare(String ipAddress) {

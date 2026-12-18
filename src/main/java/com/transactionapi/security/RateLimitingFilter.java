@@ -64,7 +64,10 @@ public class RateLimitingFilter extends OncePerRequestFilter {
             return;
         }
 
-        if (!rateLimiterService.allow(userId)) {
+        boolean allowed = userIdResolver.isAdmin(authentication)
+                ? rateLimiterService.allowAdmin(userId)
+                : rateLimiterService.allow(userId);
+        if (!allowed) {
             response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
             response.getWriter().write("Too many requests");
             return;
