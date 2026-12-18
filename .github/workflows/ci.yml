@@ -5,6 +5,9 @@ on:
   pull_request:
     branches: [ "main" ]
     types: [opened, synchronize, reopened, ready_for_review]
+  # PRs can only reuse caches saved on main, so without this each new PR downloads every dependency again.
+  push:
+    branches: [ "main" ]
 
 jobs:
   test:
